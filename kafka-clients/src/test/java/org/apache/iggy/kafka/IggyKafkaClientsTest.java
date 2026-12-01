@@ -832,6 +832,63 @@ class IggyKafkaClientsTest {
         }
     }
 
+    @Test
+    void pipelinedSendsKeepOrderWithinEachPartition() throws Exception {
+        String topic = topic();
+        int partitions = 8;
+        int perPartition = 500;
+        Properties props = producerProps(partitions);
+        props.put("linger.ms", "0");
+        props.put(IggyKafkaProducer.MAX_IN_FLIGHT, "8");
+        List<List<Future<RecordMetadata>>> sent = new ArrayList<>();
+        for (int p = 0; p < partitions; p++) {
+            sent.add(new ArrayList<>());
+        }
+        try (Producer<String, String> producer = new IggyKafkaProducer<>(props)) {
+            // Interleaved over the partitions, so several partitions have requests in flight together.
+            for (int i = 0; i < perPartition; i++) {
+                for (int p = 0; p < partitions; p++) {
+                    sent.get(p).add(producer.send(new ProducerRecord<>(topic, p, null, p + "-" + i)));
+                }
+            }
+            producer.flush();
+        }
+        for (int p = 0; p < partitions; p++) {
+            for (int i = 0; i < perPartition; i++) {
+                RecordMetadata metadata = sent.get(p).get(i).get();
+                assertEquals(p, metadata.partition());
+                assertEquals(i, metadata.offset(), "offset of record " + i + " on partition " + p);
+            }
+        }
+        try (var consumer = new IggyKafkaConsumer<String, String>(consumerProps(null))) {
+            List<TopicPartition> all = new ArrayList<>();
+            for (int p = 0; p < partitions; p++) {
+                all.add(new TopicPartition(topic, p));
+            }
+            consumer.assign(all);
+            List<ConsumerRecord<String, String>> records = drain(consumer, partitions * perPartition);
+            assertEquals(partitions * perPartition, records.size());
+            int[] next = new int[partitions];
+            for (ConsumerRecord<String, String> r : records) {
+                assertEquals(r.partition() + "-" + next[r.partition()], r.value());
+                assertEquals(next[r.partition()], r.offset());
+                next[r.partition()]++;
+            }
+        }
+    }
+
+    @Test
+    void maxInFlightMustBeInRange() {
+        for (String value : List.of("0", "257", "-1")) {
+            Properties props = producerProps(1);
+            props.put(IggyKafkaProducer.MAX_IN_FLIGHT, value);
+            assertThrows(
+                    org.apache.kafka.common.config.ConfigException.class,
+                    () -> new IggyKafkaProducer<String, String>(props),
+                    value);
+        }
+    }
+
     private static boolean readerMode() {
         return System.getProperty("iggy.consumer.mode", "reader").equals("reader");
     }

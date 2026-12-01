@@ -23,7 +23,9 @@
 # Settings come from the environment. Only those set are sent; the rest keep the demo's defaults.
 #   CLIENT=kafka                          (kafka: this library's Kafka clients; iggy: the Iggy SDK directly)
 #   Both: SIZE RATE PRODUCERS PARTITIONS SERVICES TOPICS_PER_SERVICE SKEW LINGER  (RATE=0 is unlimited, LINGER in ms)
-#   kafka: TOPICS INSTANCES CATCH_ALL POLL_IDLE MODE  (POLL_IDLE in ms, loop mode only; MODE is reader or loop)
+#   kafka: TOPICS INSTANCES CATCH_ALL POLL_IDLE MODE PARTITIONING MAX_IN_FLIGHT  (POLL_IDLE in ms, loop mode only;
+#          MODE is reader or loop; PARTITIONING=keyed sends a random key with each record;
+#          MAX_IN_FLIGHT sets the producers' iggy.producer.max.in.flight)
 #   iggy: STREAMS TOPICS_PER_STREAM CONSUMERS POLL_INTERVAL BATCH  (CONSUMERS is per service, POLL_INTERVAL in ms)
 #   WARMUP=20 DURATION=60                 (seconds)
 #   BOOTSTRAP=localhost:18090 PORT=8089
@@ -59,7 +61,7 @@ echo "Building"
 mvn -q -Pdemo compile
 
 echo "Starting the $CLIENT demo server on port $PORT (log: $LOG)"
-mvn -q -Pdemo exec:java -Ddemo.main="$MAIN" -Ddemo.port="$PORT" -Ddemo.bootstrap="$BOOTSTRAP" -Ddemo.consumerMode="${MODE:-reader}" >"$LOG" 2>&1 &
+mvn -q -Pdemo exec:java -Ddemo.main="$MAIN" -Ddemo.port="$PORT" -Ddemo.bootstrap="$BOOTSTRAP" -Ddemo.consumerMode="${MODE:-reader}" -Ddemo.partitioning="${PARTITIONING:-}" -Ddemo.producerMaxInFlight="${MAX_IN_FLIGHT:-}" >"$LOG" 2>&1 &
 SERVER=$!
 
 stop() {

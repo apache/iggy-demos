@@ -28,6 +28,7 @@ Settings specific to Iggy:
 | `iggy.username` / `iggy.password` | `iggy` / none | Iggy credentials. A password must be set here or through SASL/PLAIN |
 | `iggy.auto.create.topics` | `true` | Create missing streams and topics |
 | `iggy.default.partitions` | `1` | Partition count for topics created automatically |
+| `iggy.producer.max.in.flight` | `32` | Most send requests a producer keeps in flight, 1 to 256. An Iggy request carries one partition, so this is how many partitions send together. A partition has at most one request in flight, so its records stay in order. Sends use a second, asynchronous Iggy connection. `1` sends one request at a time |
 | `iggy.assignment.refresh.ms` | `1000` | How often a subscribed consumer asks Iggy for its partitions |
 | `iggy.consumer.mode` | `reader` | How the consumer reads. `reader` uses the Iggy SDK's partition reader: one deferred read per topic covers all of its assigned partitions, and the server answers as soon as any of them has a record. `loop` is the earlier client-side loop, kept for comparison: one request per partition in turn, then a sleep of `iggy.poll.idle.ms` |
 | `iggy.poll.idle.ms` | `20` | Loop mode only. How long `poll()` sleeps after a pass over its partitions found nothing |
@@ -104,7 +105,7 @@ Nothing is exported over JMX.
 - In reader mode, a subscribed consumer joins each topic's group through the SDK's reader, which follows the member's assignment. A partition that moves to another member is still drained from what this consumer buffered, and is then revoked.
 - In loop mode, `poll()` sends one request per assigned partition in turn, then sleeps `iggy.poll.idle.ms` if nothing came back. An idle consumer on many partitions keeps sending requests, and after a quiet spell a record can take up to that sleep plus a pass over the partitions to arrive.
 - `currentLag()` is empty until the first fetch from the partition, then reports the lag as of the latest fetch. `subscribe(SubscriptionPattern)` is unsupported.
-- One connection per client. Only the first `bootstrap.servers` entry is used.
+- One connection per client, and a second one for a producer's sends. Only the first `bootstrap.servers` entry is used.
 
 ## Demos
 
@@ -129,6 +130,8 @@ Only one demo runs at a time. Starting a run in one tab stops the run in the oth
 Each demo also has a main of its own, used by the benchmark script: `-Ddemo.main=org.apache.iggy.kafka.demo.DemoServer` or `-Ddemo.main=org.apache.iggy.kafka.demo.IggySdkDemoServer` serves just that demo's page at http://localhost:8080.
 
 The Kafka clients demo uses reader mode. Start it with `-Ddemo.consumerMode=loop`, or run the benchmark script with `MODE=loop`, to measure the earlier loop under the same load.
+
+Its producers send unkeyed records by default. `-Ddemo.partitioning=keyed`, or `PARTITIONING=keyed` for the benchmark script, gives each record a random key instead, so records go to `murmur2(key) % partitions` as with Kafka's producer. `-Ddemo.producerMaxInFlight`, or `MAX_IN_FLIGHT`, sets the producers' `iggy.producer.max.in.flight`, for example `1` to compare pipelined sends with one request at a time.
 
 Iggy's segment cleaner runs once a minute by default, which lets a full-speed run overshoot the topic cap by several GB between passes. Start Iggy with `IGGY_DATA_MAINTENANCE_MESSAGES_INTERVAL=5s` for the demo.
 
