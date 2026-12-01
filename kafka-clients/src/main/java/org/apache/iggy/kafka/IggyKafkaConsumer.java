@@ -122,6 +122,7 @@ public class IggyKafkaConsumer<K, V> implements org.apache.kafka.clients.consume
     private final long pollIdleMs;
     /** Reads through the SDK's partition readers, or null when {@code iggy.consumer.mode} is {@code loop}. */
     private final ReaderFetcher fetcher;
+
     private final boolean autoCreateTopics;
     private final ClientMetrics metrics;
     private final Sensor consumedSensor;
@@ -146,6 +147,7 @@ public class IggyKafkaConsumer<K, V> implements org.apache.kafka.clients.consume
     private final AtomicBoolean wakeup = new AtomicBoolean();
     /** Completed by {@link #wakeup}, so a wait on the readers ends at once. */
     private volatile CompletableFuture<Void> wakeSignal = new CompletableFuture<>();
+
     private final AtomicLong currentThread = new AtomicLong(NO_THREAD);
     private int refCount;
     private volatile boolean closed;
@@ -517,8 +519,7 @@ public class IggyKafkaConsumer<K, V> implements org.apache.kafka.clients.consume
             fetcher.openGroup(topic, groupId); // The group reader joins.
         } else {
             connection.call(c -> {
-                c.consumerGroups()
-                        .joinConsumerGroup(connection.streamId(), TopicId.of(topic), ConsumerId.of(groupId));
+                c.consumerGroups().joinConsumerGroup(connection.streamId(), TopicId.of(topic), ConsumerId.of(groupId));
                 return null;
             });
         }
