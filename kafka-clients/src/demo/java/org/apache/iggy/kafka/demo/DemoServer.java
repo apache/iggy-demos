@@ -74,6 +74,24 @@ public final class DemoServer extends DemoWeb<DemoServer.Settings, DemoServer.Ru
 
     static final String STREAM = "kafka";
 
+    /** The consumers' iggy.consumer.mode: reader, or loop to measure the earlier per-partition loop. */
+    static final String CONSUMER_MODE = System.getProperty("demo.consumerMode", "reader");
+
+    /**
+     * With "keyed", each record gets a random 8-byte key, so the partition is murmur2(key) % partitions,
+     * as Kafka's producer computes it. Otherwise records are unkeyed.
+     */
+    static final boolean KEYED = "keyed".equals(System.getProperty("demo.partitioning", ""));
+
+    /** The producers' iggy.producer.max.in.flight, or empty for the library's default. */
+    static final String PRODUCER_MAX_IN_FLIGHT = System.getProperty("demo.producerMaxInFlight", "");
+
+    private static byte[] randomKey() {
+        byte[] key = new byte[8];
+        java.util.concurrent.ThreadLocalRandom.current().nextBytes(key);
+        return key;
+    }
+
     DemoServer(String bootstrap, String password) {
         super(bootstrap, password);
     }
@@ -87,6 +105,11 @@ public final class DemoServer extends DemoWeb<DemoServer.Settings, DemoServer.Ru
     @Override
     String pageResource() {
         return "/demo/index.html";
+    }
+
+    @Override
+    String idleJson() {
+        return "{\"running\":false,\"consumerMode\":" + DemoJson.quote(CONSUMER_MODE) + "}";
     }
 
     @Override
@@ -415,6 +438,9 @@ public final class DemoServer extends DemoWeb<DemoServer.Settings, DemoServer.Ru
                 p.putAll(base);
                 p.put("client.id", "demo-producer-" + number);
                 p.put("linger.ms", String.valueOf(settings.linger()));
+                if (!PRODUCER_MAX_IN_FLIGHT.isEmpty()) {
+                    p.put("iggy.producer.max.in.flight", PRODUCER_MAX_IN_FLIGHT);
+                }
                 // Serializer objects rather than class names: the web server's threads may not see
                 // these classes through their context class loader.
                 producer = new IggyKafkaProducer<>(p, new ByteArraySerializer(), new ByteArraySerializer());
@@ -442,7 +468,10 @@ public final class DemoServer extends DemoWeb<DemoServer.Settings, DemoServer.Ru
                     byte[] value = new byte[settings.size()];
                     ByteBuffer.wrap(value).putLong(System.nanoTime());
                     try {
-                        producer.send(new ProducerRecord<>(topic, value), (metadata, error) -> {
+                        ProducerRecord<byte[], byte[]> record = KEYED
+                                ? new ProducerRecord<>(topic, randomKey(), value)
+                                : new ProducerRecord<>(topic, value);
+                        producer.send(record, (metadata, error) -> {
                             if (error == null) {
                                 acked.increment();
                                 if (stats != null) {
@@ -600,6 +629,7 @@ public final class DemoServer extends DemoWeb<DemoServer.Settings, DemoServer.Ru
                 c.put("auto.commit.interval.ms", "500");
                 c.put("iggy.assignment.refresh.ms", "500");
                 c.put("iggy.poll.idle.ms", String.valueOf(settings.pollIdle()));
+                c.put("iggy.consumer.mode", CONSUMER_MODE);
                 consumer = new IggyKafkaConsumer<>(c, new ByteArrayDeserializer(), new ByteArrayDeserializer());
                 resubscribe();
                 thread = new Thread(this::run, service.group + "-" + number);
@@ -740,7 +770,7 @@ public final class DemoServer extends DemoWeb<DemoServer.Settings, DemoServer.Ru
                     "{\"running\":true,\"topic\":\"%s\",\"t\":%d,"
                             + "\"size\":%d,\"rate\":%d,\"producers\":%d,\"topicCount\":%d,\"partitions\":%d,"
                             + "\"services\":%d,\"topicsPerService\":%d,\"instances\":%d,\"catchAll\":%b,\"skew\":%d,"
-                            + "\"linger\":%d,\"pollIdle\":%d,\"gc\":%s,"
+                            + "\"linger\":%d,\"pollIdle\":%d,\"consumerMode\":%s,\"gc\":%s,"
                             + "\"produced\":%.1f,\"consumed\":%.1f,\"mbps\":%.3f,\"p50\":%s,\"p99\":%s,"
                             + "\"errors\":%d,\"lastError\":%s,\"totalProduced\":%d,\"totalConsumed\":%d,"
                             + "\"lag\":%d,\"trimmed\":%d,\"trimmedRate\":%.1f,\"maxTopicMiB\":%d,"
@@ -760,6 +790,7 @@ public final class DemoServer extends DemoWeb<DemoServer.Settings, DemoServer.Ru
                     s.skew(),
                     s.linger(),
                     s.pollIdle(),
+                    DemoJson.quote(CONSUMER_MODE),
                     gcPauses,
                     (a - lastAcked) / seconds,
                     (c - lastConsumed) / seconds,

@@ -129,6 +129,7 @@ class IggyAdminClientTest {
     private static Properties consumerProps(String group, int maxPollRecords) {
         Properties p = adminProps();
         p.put("key.deserializer", StringDeserializer.class.getName());
+        p.put("iggy.consumer.mode", System.getProperty("iggy.consumer.mode", "reader"));
         p.put("value.deserializer", StringDeserializer.class.getName());
         p.put("auto.offset.reset", "earliest");
         p.put("enable.auto.commit", "false");
