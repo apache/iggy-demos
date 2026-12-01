@@ -66,6 +66,7 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /** Runs the Kafka-shaped clients against a real Iggy server in Docker. */
 class IggyKafkaClientsTest {
@@ -118,6 +119,7 @@ class IggyKafkaClientsTest {
         p.put("bootstrap.servers", bootstrap);
         p.put("iggy.password", "iggy");
         p.put("key.deserializer", StringDeserializer.class.getName());
+        p.put("iggy.consumer.mode", System.getProperty("iggy.consumer.mode", "reader"));
         p.put("value.deserializer", StringDeserializer.class.getName());
         p.put("auto.offset.reset", "earliest");
         p.put("iggy.assignment.refresh.ms", "200");
@@ -459,31 +461,85 @@ class IggyKafkaClientsTest {
     }
 
     @Test
-    void unkeyedRecordsAreSpreadByTheServer() throws Exception {
+    void unkeyedRecordsStickToAPartitionUntilBatchSize() throws Exception {
         String topic = topic();
-        Properties props = producerProps(3);
+        int partitions = 3;
+        Properties props = producerProps(partitions);
         props.put("linger.ms", "0");
+        props.put("batch.size", "1000"); // a few records' worth, so the producer moves on often
         List<RecordMetadata> sent = new ArrayList<>();
+        int count = 90;
         try (Producer<String, String> producer = new IggyKafkaProducer<>(props)) {
-            for (int i = 0; i < 9; i++) {
-                sent.add(producer.send(new ProducerRecord<>(topic, "v" + i))
-                        .get(30, java.util.concurrent.TimeUnit.SECONDS));
+            for (int i = 0; i < count; i++) {
+                sent.add(producer.send(new ProducerRecord<>(topic, "v" + i)).get(30, TimeUnit.SECONDS));
             }
         }
-        assertEquals(3, sent.stream().map(RecordMetadata::partition).distinct().count(), "all partitions used");
+        int changes = 0;
+        for (int i = 1; i < count; i++) {
+            if (sent.get(i).partition() != sent.get(i - 1).partition()) {
+                changes++;
+            }
+        }
+        assertTrue(changes > 0, "the producer moves to another partition after batch.size bytes");
+        assertTrue(changes < count / 2, "consecutive records stay on one partition: " + changes + " changes");
+        assertTrue(sent.stream().map(RecordMetadata::partition).distinct().count() > 1, "more than one partition used");
 
         try (var consumer = new IggyKafkaConsumer<String, String>(consumerProps(null))) {
             consumer.assign(
                     List.of(new TopicPartition(topic, 0), new TopicPartition(topic, 1), new TopicPartition(topic, 2)));
             Map<String, String> where = new java.util.HashMap<>();
-            drain(consumer, 9).forEach(r -> where.put(r.value(), r.partition() + "@" + r.offset()));
-            for (int i = 0; i < 9; i++) {
+            drain(consumer, count).forEach(r -> where.put(r.value(), r.partition() + "@" + r.offset()));
+            for (int i = 0; i < count; i++) {
                 assertEquals(
                         sent.get(i).partition() + "@" + sent.get(i).offset(),
                         where.get("v" + i),
                         "metadata names where the record really is");
             }
         }
+    }
+
+    @Test
+    void unkeyedRecordsStayOnOnePartitionBelowTheDefaultBatchSize() throws Exception {
+        String topic = topic();
+        Properties props = producerProps(4);
+        props.put("linger.ms", "0");
+        List<RecordMetadata> sent = new ArrayList<>();
+        try (Producer<String, String> producer = new IggyKafkaProducer<>(props)) {
+            for (int i = 0; i < 20; i++) {
+                sent.add(producer.send(new ProducerRecord<>(topic, "v" + i)).get(30, TimeUnit.SECONDS));
+            }
+        }
+        // 20 small records are far below Kafka's default batch.size of 16384 bytes.
+        assertEquals(1, sent.stream().map(RecordMetadata::partition).distinct().count());
+        for (int i = 0; i < sent.size(); i++) {
+            assertEquals(i, sent.get(i).offset());
+        }
+    }
+
+    @Test
+    void batchSizeZeroStillSendsEveryRecordInOrder() throws Exception {
+        String topic = topic();
+        Properties props = producerProps(1);
+        props.put("batch.size", "0");
+        List<Future<RecordMetadata>> sent = new ArrayList<>();
+        try (Producer<String, String> producer = new IggyKafkaProducer<>(props)) {
+            for (int i = 0; i < 50; i++) {
+                sent.add(producer.send(new ProducerRecord<>(topic, 0, null, "v" + i)));
+            }
+            producer.flush();
+        }
+        for (int i = 0; i < sent.size(); i++) {
+            assertEquals(i, sent.get(i).get().offset());
+        }
+    }
+
+    @Test
+    void negativeBatchSizeIsRefused() {
+        Properties props = producerProps(1);
+        props.put("batch.size", "-1");
+        assertThrows(
+                org.apache.kafka.common.config.ConfigException.class,
+                () -> new IggyKafkaProducer<String, String>(props));
     }
 
     @Test
@@ -748,5 +804,146 @@ class IggyKafkaClientsTest {
                 assertEquals(600, seen.size(), "every record was read");
             }
         }
+    }
+
+    @Test
+    @Timeout(60)
+    void idleConsumerGetsARecordOnAnyPartitionWithoutPolling() throws Exception {
+        assumeTrue(readerMode(), "deferred reads are the reader mode");
+        String topic = topic();
+        int partitions = 8;
+        try (Producer<String, String> producer = new IggyKafkaProducer<>(producerProps(partitions))) {
+            producer.partitionsFor(topic);
+            Properties props = consumerProps("g-" + UUID.randomUUID());
+            props.put("auto.offset.reset", "latest");
+            props.put("fetch.max.wait.ms", "5000");
+            // Loop mode would sleep this long after an empty pass; readers do not use it.
+            props.put("iggy.poll.idle.ms", "2000");
+            try (var consumer = new IggyKafkaConsumer<String, String>(props)) {
+                consumer.subscribe(List.of(topic));
+                long joined = System.currentTimeMillis();
+                while (consumer.assignment().size() < partitions && System.currentTimeMillis() - joined < 20_000) {
+                    consumer.poll(Duration.ofMillis(100));
+                }
+                assertEquals(partitions, consumer.assignment().size());
+
+                for (int partition = 0; partition < partitions; partition += 3) {
+                    // Let every read park on the server, then send to one partition.
+                    assertTrue(consumer.poll(Duration.ofMillis(300)).isEmpty());
+                    int target = partition;
+                    long[] sentAt = new long[1];
+                    Thread sender = new Thread(() -> {
+                        try {
+                            Thread.sleep(500);
+                            sentAt[0] = System.nanoTime();
+                            producer.send(new ProducerRecord<>(topic, target, null, "v" + target))
+                                    .get(10, TimeUnit.SECONDS);
+                        } catch (Exception e) {
+                            throw new RuntimeException(e);
+                        }
+                    });
+                    sender.start();
+                    ConsumerRecords<String, String> records = consumer.poll(Duration.ofSeconds(10));
+                    long receivedAt = System.nanoTime();
+                    sender.join();
+                    assertEquals(1, records.count(), "the record on partition " + target);
+                    assertEquals(target, records.iterator().next().partition());
+                    long millis = (receivedAt - sentAt[0]) / 1_000_000;
+                    // Loop mode would cycle partitions and sleep; a deferred read answers at once.
+                    assertTrue(millis < 250, "record on partition " + target + " took " + millis + " ms");
+                }
+            }
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    void wakeupEndsAWaitOnTheReaders() throws Exception {
+        assumeTrue(readerMode(), "deferred reads are the reader mode");
+        String topic = topic();
+        try (Producer<String, String> producer = new IggyKafkaProducer<>(producerProps(2))) {
+            producer.partitionsFor(topic); // Creates the topic.
+        }
+        Properties props = consumerProps(null);
+        props.put("fetch.max.wait.ms", "10000");
+        try (var consumer = new IggyKafkaConsumer<String, String>(props)) {
+            consumer.assign(List.of(new TopicPartition(topic, 0), new TopicPartition(topic, 1)));
+            consumer.poll(Duration.ofMillis(200));
+            Thread waker = new Thread(() -> {
+                try {
+                    Thread.sleep(500);
+                } catch (InterruptedException e) {
+                    return;
+                }
+                consumer.wakeup();
+            });
+            waker.start();
+            long started = System.currentTimeMillis();
+            assertThrows(WakeupException.class, () -> consumer.poll(Duration.ofSeconds(20)));
+            long millis = System.currentTimeMillis() - started;
+            waker.join();
+            assertTrue(millis < 2_000, "wakeup took " + millis + " ms");
+        }
+    }
+
+    @Test
+    void pipelinedSendsKeepOrderWithinEachPartition() throws Exception {
+        String topic = topic();
+        int partitions = 8;
+        int perPartition = 500;
+        Properties props = producerProps(partitions);
+        props.put("linger.ms", "0");
+        props.put(IggyKafkaProducer.MAX_IN_FLIGHT, "8");
+        List<List<Future<RecordMetadata>>> sent = new ArrayList<>();
+        for (int p = 0; p < partitions; p++) {
+            sent.add(new ArrayList<>());
+        }
+        try (Producer<String, String> producer = new IggyKafkaProducer<>(props)) {
+            // Interleaved over the partitions, so several partitions have requests in flight together.
+            for (int i = 0; i < perPartition; i++) {
+                for (int p = 0; p < partitions; p++) {
+                    sent.get(p).add(producer.send(new ProducerRecord<>(topic, p, null, p + "-" + i)));
+                }
+            }
+            producer.flush();
+        }
+        for (int p = 0; p < partitions; p++) {
+            for (int i = 0; i < perPartition; i++) {
+                RecordMetadata metadata = sent.get(p).get(i).get();
+                assertEquals(p, metadata.partition());
+                assertEquals(i, metadata.offset(), "offset of record " + i + " on partition " + p);
+            }
+        }
+        try (var consumer = new IggyKafkaConsumer<String, String>(consumerProps(null))) {
+            List<TopicPartition> all = new ArrayList<>();
+            for (int p = 0; p < partitions; p++) {
+                all.add(new TopicPartition(topic, p));
+            }
+            consumer.assign(all);
+            List<ConsumerRecord<String, String>> records = drain(consumer, partitions * perPartition);
+            assertEquals(partitions * perPartition, records.size());
+            int[] next = new int[partitions];
+            for (ConsumerRecord<String, String> r : records) {
+                assertEquals(r.partition() + "-" + next[r.partition()], r.value());
+                assertEquals(next[r.partition()], r.offset());
+                next[r.partition()]++;
+            }
+        }
+    }
+
+    @Test
+    void maxInFlightMustBeInRange() {
+        for (String value : List.of("0", "257", "-1")) {
+            Properties props = producerProps(1);
+            props.put(IggyKafkaProducer.MAX_IN_FLIGHT, value);
+            assertThrows(
+                    org.apache.kafka.common.config.ConfigException.class,
+                    () -> new IggyKafkaProducer<String, String>(props),
+                    value);
+        }
+    }
+
+    private static boolean readerMode() {
+        return System.getProperty("iggy.consumer.mode", "reader").equals("reader");
     }
 }

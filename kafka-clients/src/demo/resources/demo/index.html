@@ -87,6 +87,7 @@ under the License.
   label { display: flex; flex-direction: column; gap: 4px; color: var(--text-secondary); font-size: 13px; }
   label output { color: var(--text-primary); font-weight: 600; font-variant-numeric: tabular-nums; }
   label.check { flex-direction: row; align-items: center; gap: 8px; }
+  label[hidden] { display: none; }
   input[type="range"] { width: 100%; margin: 0; accent-color: var(--series-1); }
   .hint { color: var(--text-muted); font-size: 12px; }
   .actions { display: flex; gap: 10px; margin-top: 14px; }
@@ -171,7 +172,7 @@ under the License.
             <span class="hint">Each service picks its topics at random</span></label>
           <label>Instances per service <output id="o-instances"></output>
             <input id="s-instances" type="range" min="1" max="8" step="1"><input name="instances" type="hidden"></label>
-          <label>Poll wait <output id="o-pollIdle"></output>
+          <label id="pollIdle-control" hidden>Poll wait <output id="o-pollIdle"></output>
             <input id="s-pollIdle" type="range" min="0" step="1"><input name="pollIdle" type="hidden">
             <span class="hint">iggy.poll.idle.ms: how long a consumer waits after a poll finds nothing; latency includes it. Changing it restarts the instances</span></label>
           <label class="check"><input id="catchAll" type="checkbox"> Service 1 reads every topic (a catch-all)</label>
@@ -490,6 +491,9 @@ const esc = t => String(t).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;",
 const topicList = nums => nums.length > 8 ? `${nums.length} topics` : nums.map(n => "T" + n).join(" ");
 
 function update(s) {
+  // The poll wait only applies to the loop consumers; reader consumers wait on the server instead.
+  const loopMode = s.consumerMode === "loop";
+  document.getElementById("pollIdle-control").hidden = !loopMode;
   if (running !== !!s.running) setRunning(!!s.running);
   // Tells the demos page, when this page is one of its tabs, whether a run is going.
   if (window.parent !== window) window.parent.postMessage({ demoRunning: !!s.running }, "*");
@@ -547,12 +551,13 @@ function update(s) {
     `skew <b>${skewText(s.skew)}</b>`,
     `batch wait <b>${lingerText(s.linger)}</b>`,
     plural(s.services, "service"),
-    `poll wait <b>${pollIdleText(s.pollIdle)}</b>`,
+    `consumers in <b>${esc(s.consumerMode)}</b> mode`,
+    ...(loopMode ? [`poll wait <b>${pollIdleText(s.pollIdle)}</b>`] : []),
     `each topic capped at <b>${fmt(s.maxTopicMiB)}</b> MiB`,
     `sent <b>${fmt(s.totalProduced)}</b>`,
     `read <b>${fmt(s.totalConsumed)}</b>`,
     `avg send request <b>${fmt(s.sendLatencyAvg, 2)}</b> ms`,
-    `avg fetch request <b>${fmt(s.fetchLatencyAvg, 2)}</b> ms`,
+    ...(loopMode ? [`avg fetch request <b>${fmt(s.fetchLatencyAvg, 2)}</b> ms`] : []),
   ];
   if (s.lastError) items.push(`last error: ${esc(s.lastError)}`);
   document.getElementById("meta").innerHTML = items.map(i => `<span>${i}</span>`).join("");

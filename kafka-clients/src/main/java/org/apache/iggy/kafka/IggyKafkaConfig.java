@@ -21,7 +21,10 @@ package org.apache.iggy.kafka;
 
 import org.apache.kafka.common.config.ConfigException;
 
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 
@@ -105,42 +108,48 @@ final class IggyKafkaConfig {
         throw new ConfigException(key, value, "expected true or false");
     }
 
-    /** First entry of {@code bootstrap.servers}, as host and port. */
-    String host() {
-        return bootstrap()[0];
-    }
-
-    int port() {
-        String port = bootstrap()[1];
-        try {
-            return Integer.parseInt(port);
-        } catch (NumberFormatException e) {
-            throw new ConfigException(
-                    "bootstrap.servers", values.get("bootstrap.servers"), "port " + port + " is not a number");
+    /** One {@code bootstrap.servers} entry. */
+    record Server(String host, int port) {
+        @Override
+        public String toString() {
+            return host + ":" + port;
         }
     }
 
-    private String[] bootstrap() {
+    /** Every {@code bootstrap.servers} entry, in the order given. A missing port means 8090. */
+    List<Server> servers() {
         Object value = values.get("bootstrap.servers");
         if (value == null) {
             throw new ConfigException("Missing required configuration \"bootstrap.servers\"");
         }
-        String first;
+        List<String> entries = new ArrayList<>();
         if (value instanceof Iterable<?> it) {
-            var entries = it.iterator();
-            first = entries.hasNext() ? String.valueOf(entries.next()) : "";
+            it.forEach(e -> entries.add(String.valueOf(e)));
         } else {
-            first = value.toString().split(",")[0];
+            entries.addAll(Arrays.asList(value.toString().split(",")));
         }
-        first = first.trim();
-        if (first.isEmpty()) {
+        List<Server> servers = new ArrayList<>();
+        for (String entry : entries) {
+            entry = entry.trim();
+            if (entry.isEmpty()) {
+                continue;
+            }
+            int colon = entry.lastIndexOf(':');
+            if (colon < 0) {
+                servers.add(new Server(entry, 8090));
+                continue;
+            }
+            String port = entry.substring(colon + 1);
+            try {
+                servers.add(new Server(entry.substring(0, colon), Integer.parseInt(port)));
+            } catch (NumberFormatException e) {
+                throw new ConfigException("bootstrap.servers", value, "port " + port + " is not a number");
+            }
+        }
+        if (servers.isEmpty()) {
             throw new ConfigException("bootstrap.servers", value, "must name at least one server");
         }
-        int colon = first.lastIndexOf(':');
-        if (colon < 0) {
-            return new String[] {first, "8090"};
-        }
-        return new String[] {first.substring(0, colon), first.substring(colon + 1)};
+        return servers;
     }
 
     static UnsupportedOperationException unsupported(String feature) {

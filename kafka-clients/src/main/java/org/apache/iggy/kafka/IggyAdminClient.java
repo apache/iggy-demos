@@ -295,7 +295,7 @@ public class IggyAdminClient extends AdminClient {
     }
 
     /**
-     * The cluster's nodes, leader first. A single node is reported at the bootstrap address, since
+     * The cluster's nodes, leader first. A single node is reported at the bootstrap address it was reached on, since
      * the address a node advertises inside the cluster may not be the one clients reach it on.
      */
     private List<Node> nodes() {
@@ -311,7 +311,8 @@ public class IggyAdminClient extends AdminClient {
             }
         }
         if (nodes.isEmpty()) {
-            nodes.add(new Node(0, config.host(), config.port()));
+            nodes.add(
+                    new Node(0, connection.server().host(), connection.server().port()));
         }
         return nodes;
     }
