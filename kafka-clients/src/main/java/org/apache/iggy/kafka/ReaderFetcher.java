@@ -110,9 +110,7 @@ final class ReaderFetcher {
         }
         PartitionReader reader = build(
                 topic,
-                connection
-                        .reader(topic, Consumer.group(ConsumerId.of(groupId)))
-                        .options(options));
+                connection.reader(topic, Consumer.group(ConsumerId.of(groupId))).options(options));
         readers.put(topic, new TopicReader(reader, null));
     }
 
@@ -178,7 +176,10 @@ final class ReaderFetcher {
      * that {@code blocked} does not hold back. A read error of a topic is handed over as well, with
      * a null batch.
      */
-    void drain(BiConsumer<String, PolledMessages> deliver, BiConsumer<String, Throwable> failed, Predicate<String> blocked) {
+    void drain(
+            BiConsumer<String, PolledMessages> deliver,
+            BiConsumer<String, Throwable> failed,
+            Predicate<String> blocked) {
         List<Map.Entry<String, Throwable>> errors = new ArrayList<>();
         readers.forEach((topic, r) -> {
             if (r.pending != null && r.pending.isDone()) {
@@ -244,7 +245,8 @@ final class ReaderFetcher {
             }
         }
         try {
-            r.reader.seek(tp.partition(), PollingStrategy.offset(BigInteger.valueOf(offset)))
+            r.reader
+                    .seek(tp.partition(), PollingStrategy.offset(BigInteger.valueOf(offset)))
                     .get(BUILD_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
             return true;
         } catch (InterruptedException e) {
