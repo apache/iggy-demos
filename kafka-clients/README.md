@@ -54,7 +54,8 @@ Records are stored the way the Iggy Kafka gateway stores them (`gateways/kafka/d
 - Anything Iggy cannot hold as a header is packed into the payload instead and flagged with `kafka.envelope`: an empty key, a key over 255 bytes, or a header value that is null, empty or over 255 bytes. Native Iggy consumers have to decode the envelope to read these.
 - The record timestamp is kept and read back as `CreateTime`.
 - Keyed records go to `murmur2(key) % partitions`, the same partition Kafka would pick. The partition count is refreshed every `metadata.max.age.ms`, so partitions added on the server get used.
-- Unkeyed records use Iggy's balanced partitioning: the Iggy SDK spreads each batch over the partitions in turn, with a partition count it refreshes every few seconds.
+- Unkeyed records stick to one partition until `batch.size` bytes (16384 by default) have gone to it, then move to another chosen at random, as Kafka's default partitioner does without its adaptive weighting.
+- When `batch.size` is set, one send request carries at most that many bytes of a partition's records, and at least one record, so `0` sends each record alone. When it is not set, a request carries up to 4 MiB: an Iggy request holds one partition, where a Kafka request holds batches for many, so Kafka's 16384 byte default would mean many more round trips.
 - `subscribe()` joins an Iggy consumer group named after `group.id`. Iggy assigns the partitions, and changes reach a `ConsumerRebalanceListener` during `poll()`.
 - A committed offset means the next offset to read, as in Kafka. Iggy stores the last consumed offset, and the client converts between the two.
 
