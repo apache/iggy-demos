@@ -19,6 +19,7 @@
 
 package org.apache.iggy.kafka;
 
+import org.apache.iggy.client.async.reader.PartitionReaderBuilder;
 import org.apache.iggy.client.blocking.tcp.IggyTcpClient;
 import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.consumeroffset.ConsumerOffsetInfo;
@@ -120,6 +121,19 @@ final class IggyConnection implements AutoCloseable {
     /** Whether an error from {@link #call} says the thing addressed does not exist. */
     static boolean isGone(KafkaException e) {
         return e.getCause() instanceof IggyServerException server && GONE.contains(server.getRawErrorCode());
+    }
+
+    /** Whether an Iggy error code says the thing addressed does not exist. */
+    static boolean isGone(long errorCode) {
+        return errorCode >= 0 && errorCode <= Integer.MAX_VALUE && GONE.contains((int) errorCode);
+    }
+
+    /**
+     * A builder for a reader of one topic. The reader shares this client's session, so a group reader
+     * is the member this client joined as, and offsets stored through {@link #call} come from it.
+     */
+    PartitionReaderBuilder reader(String topic, Consumer consumer) {
+        return client.reader(streamId, TopicId.of(topic), consumer);
     }
 
     StreamId streamId() {

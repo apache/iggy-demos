@@ -74,6 +74,9 @@ public final class DemoServer extends DemoWeb<DemoServer.Settings, DemoServer.Ru
 
     static final String STREAM = "kafka";
 
+    /** The consumers' iggy.consumer.mode: reader, or loop to measure the earlier per-partition loop. */
+    static final String CONSUMER_MODE = System.getProperty("demo.consumerMode", "reader");
+
     DemoServer(String bootstrap, String password) {
         super(bootstrap, password);
     }
@@ -87,6 +90,11 @@ public final class DemoServer extends DemoWeb<DemoServer.Settings, DemoServer.Ru
     @Override
     String pageResource() {
         return "/demo/index.html";
+    }
+
+    @Override
+    String idleJson() {
+        return "{\"running\":false,\"consumerMode\":" + DemoJson.quote(CONSUMER_MODE) + "}";
     }
 
     @Override
@@ -600,6 +608,7 @@ public final class DemoServer extends DemoWeb<DemoServer.Settings, DemoServer.Ru
                 c.put("auto.commit.interval.ms", "500");
                 c.put("iggy.assignment.refresh.ms", "500");
                 c.put("iggy.poll.idle.ms", String.valueOf(settings.pollIdle()));
+                c.put("iggy.consumer.mode", CONSUMER_MODE);
                 consumer = new IggyKafkaConsumer<>(c, new ByteArrayDeserializer(), new ByteArrayDeserializer());
                 resubscribe();
                 thread = new Thread(this::run, service.group + "-" + number);
@@ -740,7 +749,7 @@ public final class DemoServer extends DemoWeb<DemoServer.Settings, DemoServer.Ru
                     "{\"running\":true,\"topic\":\"%s\",\"t\":%d,"
                             + "\"size\":%d,\"rate\":%d,\"producers\":%d,\"topicCount\":%d,\"partitions\":%d,"
                             + "\"services\":%d,\"topicsPerService\":%d,\"instances\":%d,\"catchAll\":%b,\"skew\":%d,"
-                            + "\"linger\":%d,\"pollIdle\":%d,\"gc\":%s,"
+                            + "\"linger\":%d,\"pollIdle\":%d,\"consumerMode\":%s,\"gc\":%s,"
                             + "\"produced\":%.1f,\"consumed\":%.1f,\"mbps\":%.3f,\"p50\":%s,\"p99\":%s,"
                             + "\"errors\":%d,\"lastError\":%s,\"totalProduced\":%d,\"totalConsumed\":%d,"
                             + "\"lag\":%d,\"trimmed\":%d,\"trimmedRate\":%.1f,\"maxTopicMiB\":%d,"
@@ -760,6 +769,7 @@ public final class DemoServer extends DemoWeb<DemoServer.Settings, DemoServer.Ru
                     s.skew(),
                     s.linger(),
                     s.pollIdle(),
+                    DemoJson.quote(CONSUMER_MODE),
                     gcPauses,
                     (a - lastAcked) / seconds,
                     (c - lastConsumed) / seconds,
