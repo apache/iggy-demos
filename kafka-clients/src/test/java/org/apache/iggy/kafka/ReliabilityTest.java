@@ -217,8 +217,7 @@ class ReliabilityTest {
                         f.get(60, TimeUnit.SECONDS);
                     } catch (ExecutionException failed) {
                         assertTrue(
-                                failed.getCause() instanceof org.apache.kafka.common.KafkaException,
-                                failed.toString());
+                                failed.getCause() instanceof org.apache.kafka.common.KafkaException, failed.toString());
                     }
                 }
             } finally {
@@ -292,7 +291,8 @@ class ReliabilityTest {
             String value = p + "-" + i;
             try {
                 futures.add(producer.send(
-                        new ProducerRecord<>(topic, p, null, value), (m, e) -> callbacks.merge(value, 1, Integer::sum)));
+                        new ProducerRecord<>(topic, p, null, value),
+                        (m, e) -> callbacks.merge(value, 1, Integer::sum)));
                 sentValues.add(value);
             } catch (org.apache.kafka.common.errors.TimeoutException bufferFull) {
                 return; // The buffer stayed full while the server was stalled; stop sending this round.

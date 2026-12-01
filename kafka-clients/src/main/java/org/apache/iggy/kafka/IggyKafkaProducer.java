@@ -106,9 +106,11 @@ public class IggyKafkaProducer<K, V> implements Producer<K, V> {
     private static final long MAX_REQUEST_BYTES = 4L * 1024 * 1024;
     /** Kafka's default batch.size, where an unkeyed topic moves to another partition when it is not set. */
     private static final long DEFAULT_BATCH_SIZE = 16_384;
+
     static final String MAX_IN_FLIGHT = "iggy.producer.max.in.flight";
     /** The SDK's default limit on operations in flight on one connection. */
     private static final int MAX_IN_FLIGHT_LIMIT = 256;
+
     private static final Duration ABANDON_TIMEOUT = Duration.ofSeconds(30);
     private static final Duration CLOSE_TIMEOUT = Duration.ofSeconds(10);
     /** Most records the sender drains under one queue lock; the byte cap is checked after each chunk. */
@@ -121,11 +123,13 @@ public class IggyKafkaProducer<K, V> implements Producer<K, V> {
     private final IggyConnection connection;
     /** The connection the sends go over, with requests in flight together. */
     private final AsyncIggyTcpClient sends;
+
     private final int maxInFlight;
     /** Bytes per request: batch.size when set, else MAX_REQUEST_BYTES. */
     private final long maxRequestBytes;
     /** Bytes an unkeyed topic sends to one partition before it moves on: batch.size, else Kafka's default. */
     private final long stickyBytes;
+
     private final Map<String, Sticky> sticky = new java.util.concurrent.ConcurrentHashMap<>();
     private final Serializer<K> keySerializer;
     private final Serializer<V> valueSerializer;
@@ -140,9 +144,11 @@ public class IggyKafkaProducer<K, V> implements Producer<K, V> {
     private final Map<TopicPartition, ArrayDeque<Pending>> waiting = new LinkedHashMap<>();
     /** Partitions with a request in flight; each waits for it before its next one. */
     private final Set<TopicPartition> busy = new HashSet<>();
+
     private int sending;
     /** Set when close(timeout) ran out of time: nothing more is sent, and queued records fail. */
     private boolean forced;
+
     private final Object inFlightLock = new Object();
     private final Thread sender;
     private final ClientMetrics metrics;
@@ -453,7 +459,8 @@ public class IggyKafkaProducer<K, V> implements Producer<K, V> {
         if (forced) {
             return;
         }
-        Iterator<Map.Entry<TopicPartition, ArrayDeque<Pending>>> it = waiting.entrySet().iterator();
+        Iterator<Map.Entry<TopicPartition, ArrayDeque<Pending>>> it =
+                waiting.entrySet().iterator();
         while (it.hasNext() && sending < maxInFlight) {
             Map.Entry<TopicPartition, ArrayDeque<Pending>> entry = it.next();
             if (busy.contains(entry.getKey())) {
@@ -520,16 +527,16 @@ public class IggyKafkaProducer<K, V> implements Producer<K, V> {
         if (sent.messages > 0) {
             busy.remove(requested);
             sending--;
-            Throwable failure = sent.error instanceof CompletionException ce && ce.getCause() != null
-                    ? ce.getCause()
-                    : sent.error;
+            Throwable failure =
+                    sent.error instanceof CompletionException ce && ce.getCause() != null ? ce.getCause() : sent.error;
             if (failure == null) {
                 latencySensor.record((System.nanoTime() - sent.started) / 1_000_000.0);
                 SendMessagesResponse response = sent.response;
                 if (response != null && !response.confirmations().isEmpty()) {
                     SendConfirmation confirmation = response.confirmations().get(0);
                     baseOffset = confirmation.baseOffset().longValue();
-                    tp = new TopicPartition(tp.topic(), confirmation.partitionId().intValue());
+                    tp = new TopicPartition(
+                            tp.topic(), confirmation.partitionId().intValue());
                 }
             } else {
                 error = failure instanceof Exception e ? e : new KafkaException(failure);
@@ -571,8 +578,7 @@ public class IggyKafkaProducer<K, V> implements Producer<K, V> {
         Throwable cause = e instanceof IggyOperationException ? e : e.getCause();
         if (cause instanceof IggyOperationException lost && lost.getErrorCode() == IggyErrorCode.OPERATION_UNCERTAIN) {
             try {
-                sends.abandonOperation(lost.getOperationId())
-                        .get(ABANDON_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                sends.abandonOperation(lost.getOperationId()).get(ABANDON_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 e.addSuppressed(interrupted);

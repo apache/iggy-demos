@@ -80,6 +80,7 @@ final class IggyConnection implements AutoCloseable {
     private final Security security;
     /** The configured request.timeout.ms, or null for the SDK's default. */
     private final Duration requestTimeout;
+
     private final IggyTcpClient client;
     private final StreamId streamId;
     private final Map<String, CachedCount> partitionCounts = new ConcurrentHashMap<>();

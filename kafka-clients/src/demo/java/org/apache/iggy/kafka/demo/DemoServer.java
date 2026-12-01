@@ -468,8 +468,9 @@ public final class DemoServer extends DemoWeb<DemoServer.Settings, DemoServer.Ru
                     byte[] value = new byte[settings.size()];
                     ByteBuffer.wrap(value).putLong(System.nanoTime());
                     try {
-                        ProducerRecord<byte[], byte[]> record =
-                                KEYED ? new ProducerRecord<>(topic, randomKey(), value) : new ProducerRecord<>(topic, value);
+                        ProducerRecord<byte[], byte[]> record = KEYED
+                                ? new ProducerRecord<>(topic, randomKey(), value)
+                                : new ProducerRecord<>(topic, value);
                         producer.send(record, (metadata, error) -> {
                             if (error == null) {
                                 acked.increment();
