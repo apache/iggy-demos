@@ -418,4 +418,27 @@ class ReliabilityTest {
             members.forEach(IggyKafkaConsumer::close);
         }
     }
+
+    @Test
+    void unreachableFirstBootstrapServerIsSkipped() throws Exception {
+        String topic = topic();
+        String servers = "127.0.0.1:1," + bootstrap;
+        Properties producer = producerProps(1);
+        producer.put("bootstrap.servers", servers);
+        try (Producer<String, String> p = new IggyKafkaProducer<>(producer)) {
+            p.send(new ProducerRecord<>(topic, "v")).get(30, TimeUnit.SECONDS);
+        }
+        Properties consumer = consumerProps(null);
+        consumer.put("bootstrap.servers", servers);
+        try (var c = new IggyKafkaConsumer<String, String>(consumer)) {
+            c.assign(List.of(new TopicPartition(topic, 0)));
+            List<ConsumerRecord<String, String>> read = new ArrayList<>();
+            long deadline = System.currentTimeMillis() + 30_000;
+            while (read.isEmpty() && System.currentTimeMillis() < deadline) {
+                c.poll(Duration.ofMillis(200)).forEach(read::add);
+            }
+            assertEquals(1, read.size());
+            assertEquals("v", read.get(0).value());
+        }
+    }
 }

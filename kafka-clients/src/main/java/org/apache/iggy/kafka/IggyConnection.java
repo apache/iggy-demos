@@ -28,6 +28,7 @@ import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.identifier.ConsumerId;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
+import org.apache.iggy.kafka.IggyKafkaConfig.Server;
 import org.apache.iggy.message.Message;
 import org.apache.iggy.message.PolledMessages;
 import org.apache.iggy.message.PollingStrategy;
@@ -49,9 +50,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
 
 /**
@@ -82,6 +85,7 @@ final class IggyConnection implements AutoCloseable {
     private final Duration requestTimeout;
 
     private final IggyTcpClient client;
+    private final Server server;
     private final StreamId streamId;
     private final Map<String, CachedCount> partitionCounts = new ConcurrentHashMap<>();
     private final long metadataMaxAgeMs;
@@ -99,24 +103,54 @@ final class IggyConnection implements AutoCloseable {
             throw new ConfigException("request.timeout.ms", rawTimeout, "must be greater than 0 for Iggy");
         }
         this.requestTimeout = rawTimeout == null ? null : Duration.ofMillis(requestTimeout);
-        try {
-            var builder = IggyTcpClient.builder()
-                    .host(config.host())
-                    .port(config.port())
-                    .credentials(security.username(), security.password());
-            if (this.requestTimeout != null) {
-                builder.requestTimeout(this.requestTimeout);
-            }
-            if (security.tls()) {
-                builder.enableTls();
-                if (security.trustedCertificates() != null) {
-                    builder.tlsCertificate(security.trustedCertificates());
+        List<Server> servers = config.servers();
+        IggyTcpClient connected = null;
+        Server reached = null;
+        KafkaException failure = null;
+        for (Server target : servers) {
+            try {
+                var builder = IggyTcpClient.builder()
+                        .host(target.host())
+                        .port(target.port())
+                        .credentials(security.username(), security.password());
+                if (this.requestTimeout != null) {
+                    builder.requestTimeout(this.requestTimeout);
                 }
+                if (security.tls()) {
+                    builder.enableTls();
+                    if (security.trustedCertificates() != null) {
+                        builder.tlsCertificate(security.trustedCertificates());
+                    }
+                }
+                connected = builder.buildAndLogin();
+                reached = target;
+                break;
+            } catch (RuntimeException e) {
+                failure = connectFailure(failure, servers, e);
             }
-            this.client = builder.buildAndLogin();
-        } catch (RuntimeException e) {
-            throw new KafkaException("Failed to connect to Iggy at " + config.host() + ":" + config.port(), e);
         }
+        if (connected == null) {
+            throw failure;
+        }
+        this.client = connected;
+        this.server = reached;
+    }
+
+    /**
+     * The error for a failed connection to every server. The first failure is the cause, and the
+     * failures from the later servers are added to it as suppressed.
+     */
+    private static KafkaException connectFailure(KafkaException previous, List<Server> servers, Throwable cause) {
+        if (previous == null) {
+            return new KafkaException("Failed to connect to Iggy at " + servers, cause);
+        }
+        previous.getCause().addSuppressed(cause);
+        return previous;
+    }
+
+    /** The bootstrap server the shared client connected to. */
+    Server server() {
+        return server;
     }
 
     /** Runs one call against the shared client. The blocking client is not shared concurrently. */
@@ -131,33 +165,52 @@ final class IggyConnection implements AutoCloseable {
     }
 
     /**
-     * Opens a second, asynchronous connection with the same address, credentials, TLS and request
+     * Opens a second, asynchronous connection with the same servers, credentials, TLS and request
      * timeout. Its calls are not serialised: up to {@code maxPending} can be in flight together, which
      * the blocking client above cannot do through {@link #call}. The caller closes it.
      */
     AsyncIggyTcpClient openAsync(int maxPending, long maxPendingBytes) {
-        var builder = AsyncIggyTcpClient.builder()
-                .host(config.host())
-                .port(config.port())
-                .credentials(security.username(), security.password())
-                .pendingOperations(maxPending, maxPendingBytes);
-        if (requestTimeout != null) {
-            builder.requestTimeout(requestTimeout);
-        }
-        if (security.tls()) {
-            builder.enableTls();
-            if (security.trustedCertificates() != null) {
-                builder.tlsCertificate(security.trustedCertificates());
+        // The server the shared client reached first, then the rest in their configured order.
+        List<Server> servers = new ArrayList<>(config.servers());
+        servers.remove(server);
+        servers.add(0, server);
+        KafkaException failure = null;
+        for (Server target : servers) {
+            var builder = AsyncIggyTcpClient.builder()
+                    .host(target.host())
+                    .port(target.port())
+                    .credentials(security.username(), security.password())
+                    .pendingOperations(maxPending, maxPendingBytes);
+            if (requestTimeout != null) {
+                builder.requestTimeout(requestTimeout);
+            }
+            if (security.tls()) {
+                builder.enableTls();
+                if (security.trustedCertificates() != null) {
+                    builder.tlsCertificate(security.trustedCertificates());
+                }
+            }
+            CompletableFuture<AsyncIggyTcpClient> connecting = null;
+            try {
+                connecting = builder.buildAndLogin();
+                return connecting.get(CONNECT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                closeWhenConnected(connecting);
+                Thread.currentThread().interrupt();
+                throw new InterruptException(e);
+            } catch (ExecutionException | TimeoutException | RuntimeException e) {
+                closeWhenConnected(connecting);
+                Throwable cause = e instanceof ExecutionException ? e.getCause() : e;
+                failure = connectFailure(failure, servers, cause);
             }
         }
-        try {
-            return builder.buildAndLogin().get(CONNECT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new InterruptException(e);
-        } catch (ExecutionException | java.util.concurrent.TimeoutException | RuntimeException e) {
-            Throwable cause = e instanceof ExecutionException ? e.getCause() : e;
-            throw new KafkaException("Failed to connect to Iggy at " + config.host() + ":" + config.port(), cause);
+        throw failure;
+    }
+
+    /** Closes a client that finishes connecting after its caller gave up on it. */
+    private static void closeWhenConnected(CompletableFuture<AsyncIggyTcpClient> connecting) {
+        if (connecting != null) {
+            connecting.thenAccept(AsyncIggyTcpClient::close);
         }
     }
 

@@ -14,7 +14,7 @@ The jar is not in any Maven repository. Build it with `mvn package` (see Buildin
 
 ## Configuration
 
-These Kafka settings work as they do in Kafka: `bootstrap.servers` (only the first entry is used), `key.serializer`, `value.serializer`, `key.deserializer`, `value.deserializer`, `client.id`, `linger.ms`, `buffer.memory`, `max.block.ms`, `metadata.max.age.ms`, `request.timeout.ms`, `group.id`, `enable.auto.commit`, `auto.commit.interval.ms`, `auto.offset.reset`, `max.poll.records` and `allow.auto.create.topics`.
+These Kafka settings work as they do in Kafka: `bootstrap.servers`, `key.serializer`, `value.serializer`, `key.deserializer`, `value.deserializer`, `client.id`, `linger.ms`, `buffer.memory`, `max.block.ms`, `metadata.max.age.ms`, `request.timeout.ms`, `group.id`, `enable.auto.commit`, `auto.commit.interval.ms`, `auto.offset.reset`, `max.poll.records` and `allow.auto.create.topics`.
 
 `fetch.max.wait.ms` (default 500) is how long the server holds a read open when there is nothing new, as in Kafka. Iggy answers as soon as one record arrives, so `fetch.min.bytes` is not used. Iggy caps the wait at its `sharding.deferred_poll_max_wait`, 30 s by default, and this library refuses values above 30 s.
 
@@ -106,7 +106,7 @@ Nothing is exported over JMX.
 - In reader mode, a subscribed consumer joins each topic's group through the SDK's reader, which follows the member's assignment. A partition that moves to another member is still drained from what this consumer buffered, and is then revoked.
 - In loop mode, `poll()` sends one request per assigned partition in turn, then sleeps `iggy.poll.idle.ms` if nothing came back. An idle consumer on many partitions keeps sending requests, and after a quiet spell a record can take up to that sleep plus a pass over the partitions to arrive.
 - `currentLag()` is empty until the first fetch from the partition, then reports the lag as of the latest fetch. `subscribe(SubscriptionPattern)` is unsupported.
-- One connection per client, and a second one for a producer's sends. Only the first `bootstrap.servers` entry is used.
+- One connection per client, and a second one for a producer's sends. Each connection tries the `bootstrap.servers` entries in order until one connects, then the Iggy SDK moves it to the cluster leader and follows the leader from then on.
 
 ## Demos
 
