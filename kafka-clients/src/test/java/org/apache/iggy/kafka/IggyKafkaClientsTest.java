@@ -463,31 +463,160 @@ class IggyKafkaClientsTest {
     }
 
     @Test
-    void unkeyedRecordsAreSpreadByTheServer() throws Exception {
+    void unkeyedRecordsStickToAPartitionUntilBatchSize() throws Exception {
         String topic = topic();
-        Properties props = producerProps(3);
+        int partitions = 3;
+        Properties props = producerProps(partitions);
         props.put("linger.ms", "0");
+        props.put("batch.size", "1000"); // a few records' worth, so the producer moves on often
         List<RecordMetadata> sent = new ArrayList<>();
+        int count = 90;
         try (Producer<String, String> producer = new IggyKafkaProducer<>(props)) {
-            for (int i = 0; i < 9; i++) {
-                sent.add(producer.send(new ProducerRecord<>(topic, "v" + i))
-                        .get(30, java.util.concurrent.TimeUnit.SECONDS));
+            for (int i = 0; i < count; i++) {
+                sent.add(producer.send(new ProducerRecord<>(topic, "v" + i)).get(30, TimeUnit.SECONDS));
             }
         }
-        assertEquals(3, sent.stream().map(RecordMetadata::partition).distinct().count(), "all partitions used");
+        int changes = 0;
+        for (int i = 1; i < count; i++) {
+            if (sent.get(i).partition() != sent.get(i - 1).partition()) {
+                changes++;
+            }
+        }
+        assertTrue(changes > 0, "the producer moves to another partition after batch.size bytes");
+        assertTrue(changes < count / 2, "consecutive records stay on one partition: " + changes + " changes");
+        assertTrue(sent.stream().map(RecordMetadata::partition).distinct().count() > 1, "more than one partition used");
 
         try (var consumer = new IggyKafkaConsumer<String, String>(consumerProps(null))) {
             consumer.assign(
                     List.of(new TopicPartition(topic, 0), new TopicPartition(topic, 1), new TopicPartition(topic, 2)));
             Map<String, String> where = new java.util.HashMap<>();
-            drain(consumer, 9).forEach(r -> where.put(r.value(), r.partition() + "@" + r.offset()));
-            for (int i = 0; i < 9; i++) {
+            drain(consumer, count).forEach(r -> where.put(r.value(), r.partition() + "@" + r.offset()));
+            for (int i = 0; i < count; i++) {
                 assertEquals(
                         sent.get(i).partition() + "@" + sent.get(i).offset(),
                         where.get("v" + i),
                         "metadata names where the record really is");
             }
         }
+    }
+
+    @Test
+    void unkeyedRecordsStayOnOnePartitionBelowTheDefaultBatchSize() throws Exception {
+        String topic = topic();
+        Properties props = producerProps(4);
+        props.put("linger.ms", "0");
+        List<RecordMetadata> sent = new ArrayList<>();
+        try (Producer<String, String> producer = new IggyKafkaProducer<>(props)) {
+            for (int i = 0; i < 20; i++) {
+                sent.add(producer.send(new ProducerRecord<>(topic, "v" + i)).get(30, TimeUnit.SECONDS));
+            }
+        }
+        // 20 small records are far below Kafka's default batch.size of 16384 bytes.
+        assertEquals(1, sent.stream().map(RecordMetadata::partition).distinct().count());
+        for (int i = 0; i < sent.size(); i++) {
+            assertEquals(i, sent.get(i).offset());
+        }
+    }
+
+    @Test
+    void fullBatchIsSentWithoutLingering() throws Exception {
+        String topic = topic();
+        Properties props = producerProps(1);
+        props.put("linger.ms", "2000");
+        props.put("batch.size", "1000");
+        try (Producer<String, String> producer = new IggyKafkaProducer<>(props)) {
+            producer.partitionsFor(topic); // create the topic first
+            long start = System.nanoTime();
+            List<Future<RecordMetadata>> sent = new ArrayList<>();
+            for (int i = 0; i < 10; i++) {
+                sent.add(producer.send(new ProducerRecord<>(topic, "x".repeat(1000))));
+            }
+            for (Future<RecordMetadata> f : sent) {
+                f.get(30, TimeUnit.SECONDS);
+            }
+            long tookMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            assertTrue(tookMs < 1500, "full batches do not wait for linger.ms: " + tookMs + " ms");
+        }
+    }
+
+    @Test
+    void unkeyedRecordsMoveOffAPartitionThatIsDeleted() throws Exception {
+        String topic = topic();
+        Properties props = producerProps(2);
+        props.put("batch.size", "0"); // each record goes to the other partition
+        try (Producer<String, String> producer = new IggyKafkaProducer<>(props)) {
+            int partition;
+            do {
+                partition = producer.send(new ProducerRecord<>(topic, "before"))
+                        .get(30, TimeUnit.SECONDS)
+                        .partition();
+            } while (partition != 0);
+
+            deletePartition(topic);
+
+            RecordMetadata after =
+                    producer.send(new ProducerRecord<>(topic, "after")).get(30, TimeUnit.SECONDS);
+            assertEquals(0, after.partition());
+            assertTrue(after.hasOffset());
+        }
+    }
+
+    @Test
+    void sendToATopicWithNoPartitionsFailsTheRecord() throws Exception {
+        String topic = topic();
+        try (Producer<String, String> producer = new IggyKafkaProducer<>(producerProps(1))) {
+            producer.partitionsFor(topic); // create the topic first
+        }
+        deletePartition(topic);
+
+        try (Producer<String, String> producer = new IggyKafkaProducer<>(producerProps(1))) {
+            for (String key : new String[] {null, "key"}) {
+                Future<RecordMetadata> sent = producer.send(new ProducerRecord<>(topic, key, "v"));
+                ExecutionException failed =
+                        assertThrows(ExecutionException.class, () -> sent.get(30, TimeUnit.SECONDS));
+                assertInstanceOf(TimeoutException.class, failed.getCause());
+            }
+        }
+    }
+
+    private static void deletePartition(String topic) {
+        try (var admin = org.apache.iggy.client.blocking.tcp.IggyTcpClient.builder()
+                .host(iggy.getHost())
+                .port(iggy.getMappedPort(8090))
+                .credentials("iggy", "iggy")
+                .buildAndLogin()) {
+            admin.partitions()
+                    .deletePartitions(
+                            org.apache.iggy.identifier.StreamId.of("kafka"),
+                            org.apache.iggy.identifier.TopicId.of(topic),
+                            1L);
+        }
+    }
+
+    @Test
+    void batchSizeZeroStillSendsEveryRecordInOrder() throws Exception {
+        String topic = topic();
+        Properties props = producerProps(1);
+        props.put("batch.size", "0");
+        List<Future<RecordMetadata>> sent = new ArrayList<>();
+        try (Producer<String, String> producer = new IggyKafkaProducer<>(props)) {
+            for (int i = 0; i < 50; i++) {
+                sent.add(producer.send(new ProducerRecord<>(topic, 0, null, "v" + i)));
+            }
+            producer.flush();
+        }
+        for (int i = 0; i < sent.size(); i++) {
+            assertEquals(i, sent.get(i).get().offset());
+        }
+    }
+
+    @Test
+    void negativeBatchSizeIsRefused() {
+        Properties props = producerProps(1);
+        props.put("batch.size", "-1");
+        assertThrows(
+                org.apache.kafka.common.config.ConfigException.class,
+                () -> new IggyKafkaProducer<String, String>(props));
     }
 
     @Test

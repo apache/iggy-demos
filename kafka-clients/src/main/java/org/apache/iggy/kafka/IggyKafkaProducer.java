@@ -22,13 +22,13 @@ package org.apache.iggy.kafka;
 import org.apache.iggy.client.async.tcp.AsyncIggyTcpClient;
 import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyOperationException;
+import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.kafka.RecordCodec.KafkaRecord;
 import org.apache.iggy.kafka.RecordCodec.Window;
 import org.apache.iggy.message.Message;
 import org.apache.iggy.message.MessageHeader;
 import org.apache.iggy.message.Partitioning;
-import org.apache.iggy.message.SendConfirmation;
 import org.apache.iggy.message.SendMessagesResponse;
 import org.apache.kafka.clients.consumer.ConsumerGroupMetadata;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
@@ -66,9 +66,11 @@ import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -89,9 +91,11 @@ import java.util.concurrent.TimeUnit;
  *
  * <p>Keyed records go to {@code murmur2(key) % partitions}, the same partition Kafka's default
  * partitioner picks, using a partition count refreshed every {@code metadata.max.age.ms}. Unkeyed
- * records are sent with Iggy's balanced partitioning: the Iggy SDK spreads each batch over the
- * partitions in turn, with a partition count it refreshes every few seconds. Transactions are not
- * supported.
+ * records stick to one partition until {@code batch.size} bytes (16384 by default) have gone to it,
+ * then move to another chosen at random, as Kafka's default partitioner does without its adaptive
+ * weighting. When {@code batch.size} is set, one send request carries at most that many bytes of a
+ * partition's records, at least one record; otherwise up to 4 MiB, because an Iggy request carries one
+ * partition rather than Kafka's many. Transactions are not supported.
  */
 public class IggyKafkaProducer<K, V> implements Producer<K, V> {
 
@@ -99,6 +103,8 @@ public class IggyKafkaProducer<K, V> implements Producer<K, V> {
     private static final long MAX_ROUND_BYTES = 4L * 1024 * 1024;
     /** Most bytes in one send request; a partition with more waiting sends the rest in its next request. */
     private static final long MAX_REQUEST_BYTES = 4L * 1024 * 1024;
+    /** Kafka's default batch.size, where an unkeyed topic moves to another partition when it is not set. */
+    private static final long DEFAULT_BATCH_SIZE = 16_384;
 
     static final String MAX_IN_FLIGHT = "iggy.producer.max.in.flight";
     /** The most this library allows; the SDK's own default limit on pending operations is the same. */
@@ -121,6 +127,15 @@ public class IggyKafkaProducer<K, V> implements Producer<K, V> {
     private final AsyncIggyTcpClient sends;
 
     private final int maxInFlight;
+    /** Bytes per request: batch.size when set, up to MAX_REQUEST_BYTES. */
+    private final long maxRequestBytes;
+    /**
+     * batch.size, else Kafka's default: the bytes a partition sends without lingering further, and that an
+     * unkeyed topic sends to one partition before it moves on.
+     */
+    private final long batchBytes;
+
+    private final Map<String, Sticky> sticky = new ConcurrentHashMap<>();
     private final Serializer<K> keySerializer;
     private final Serializer<V> valueSerializer;
     private final long lingerMs;
@@ -180,6 +195,14 @@ public class IggyKafkaProducer<K, V> implements Producer<K, V> {
             throw new ConfigException(MAX_IN_FLIGHT, rawInFlight, "must be between 1 and " + MAX_IN_FLIGHT_LIMIT);
         }
         this.maxInFlight = (int) inFlightValue;
+        Object rawBatchSize = config.raw("batch.size");
+        long batchSize = config.longValue("batch.size", DEFAULT_BATCH_SIZE);
+        if (batchSize < 0) {
+            throw new ConfigException("batch.size", rawBatchSize, "must be at least 0");
+        }
+        // 0 turns batching off in Kafka: each record goes alone, which a 1-byte limit gives here too.
+        this.batchBytes = Math.max(1, batchSize);
+        this.maxRequestBytes = rawBatchSize == null ? MAX_REQUEST_BYTES : Math.min(MAX_REQUEST_BYTES, batchBytes);
         this.connection = new IggyConnection(config);
         try {
             this.sends = connection.openAsync(maxInFlight, Math.max(64L * 1024 * 1024, 2 * bufferMemory));
@@ -223,12 +246,14 @@ public class IggyKafkaProducer<K, V> implements Producer<K, V> {
         }
         CompletableFuture<RecordMetadata> future = new CompletableFuture<>();
         try {
-            int partition = partition(record, key);
             long timestamp = record.timestamp() != null ? record.timestamp() : System.currentTimeMillis();
             RecordCodec.timestampIn(timestamp); // Refused here, so the sender thread never meets one.
             KafkaRecord kafkaRecord = KafkaRecord.of(key, value, record.headers(), timestamp);
             int size = size(kafkaRecord);
-            enqueue(new Pending(new TopicPartition(record.topic(), partition), kafkaRecord, size, future, callback));
+            int partition = partition(record, key, size);
+            boolean movable = record.partition() == null && key == null;
+            enqueue(new Pending(
+                    new TopicPartition(record.topic(), partition), kafkaRecord, size, future, callback, movable));
         } catch (InterruptException | ClosedWhileSending | IllegalArgumentException | IllegalStateException e) {
             throw e; // Kafka throws these from send() rather than failing the record.
         } catch (RuntimeException e) {
@@ -289,12 +314,12 @@ public class IggyKafkaProducer<K, V> implements Producer<K, V> {
         }
     }
 
-    private int partition(ProducerRecord<K, V> record, byte[] key) {
-        int partitions = Math.toIntExact(connection.partitionCount(record.topic()));
+    private int partition(ProducerRecord<K, V> record, byte[] key, int size) {
+        int partitions = partitionCount(record.topic());
         if (record.partition() != null) {
             if (record.partition() >= partitions) {
                 connection.invalidate(record.topic());
-                partitions = Math.toIntExact(connection.partitionCount(record.topic()));
+                partitions = partitionCount(record.topic());
             }
             if (record.partition() >= partitions) {
                 throw new TimeoutException("Partition " + record.partition() + " of topic " + record.topic()
@@ -305,7 +330,47 @@ public class IggyKafkaProducer<K, V> implements Producer<K, V> {
         if (key != null) {
             return Utils.toPositive(Utils.murmur2(key)) % partitions;
         }
-        return RecordMetadata.UNKNOWN_PARTITION; // The SDK spreads the batch over the partitions.
+        return unkeyedPartition(record.topic(), partitions, size);
+    }
+
+    private int partitionCount(String topic) {
+        int partitions = Math.toIntExact(connection.partitionCount(topic));
+        if (partitions == 0) {
+            connection.invalidate(topic);
+            throw new TimeoutException("Topic " + topic + " has no partitions.");
+        }
+        return partitions;
+    }
+
+    private int unkeyedPartition(String topic, int partitions, int size) {
+        return sticky.computeIfAbsent(topic, t -> new Sticky()).partition(partitions, size, batchBytes);
+    }
+
+    /**
+     * The partition an unkeyed topic sends to now. It stays until {@code limit} bytes have gone to it,
+     * then moves to another partition chosen at random, as Kafka's built-in partitioner does.
+     */
+    private static final class Sticky {
+        private int partition = -1;
+        private long bytes;
+
+        synchronized int partition(int partitions, int size, long limit) {
+            if (partition < 0 || partition >= partitions || bytes >= limit) {
+                partition = next(partition, partitions);
+                bytes = 0;
+            }
+            bytes += size;
+            return partition;
+        }
+
+        private static int next(int current, int partitions) {
+            ThreadLocalRandom random = ThreadLocalRandom.current();
+            if (current < 0 || current >= partitions || partitions == 1) {
+                return random.nextInt(partitions);
+            }
+            int other = random.nextInt(partitions - 1); // Any partition but the current one.
+            return other >= current ? other + 1 : other;
+        }
     }
 
     private Future<RecordMetadata> fail(
@@ -373,7 +438,7 @@ public class IggyKafkaProducer<K, V> implements Producer<K, V> {
             complete(p, unknownOffset(p.partition, p), new KafkaException("Producer is closed forcefully."));
             return 0;
         }
-        waiting.computeIfAbsent(p.partition, this::newWaiting).records.add(p);
+        waiting.computeIfAbsent(p.partition, this::newWaiting).add(p);
         waitingBytes += p.size;
         return p.size;
     }
@@ -381,8 +446,7 @@ public class IggyKafkaProducer<K, V> implements Producer<K, V> {
     private Waiting newWaiting(TopicPartition partition) {
         long now = System.nanoTime();
         // Behind a request, that request's round trip is the wait.
-        return new Waiting(
-                new ArrayDeque<>(), busy.contains(partition) ? now : now + TimeUnit.MILLISECONDS.toNanos(lingerMs));
+        return new Waiting(busy.contains(partition) ? now : now + TimeUnit.MILLISECONDS.toNanos(lingerMs));
     }
 
     private void failUnsent() {
@@ -397,8 +461,8 @@ public class IggyKafkaProducer<K, V> implements Producer<K, V> {
     }
 
     /**
-     * Starts a request for each partition whose records are due and that has none in flight, within
-     * the limit. Returns how long, in nanoseconds, the sender can wait before the next one is due.
+     * Starts a request for each partition whose records are due, or fill a batch, and that has none
+     * in flight, within the limit. Returns how long, in nanoseconds, the sender can wait before the next one is due.
      */
     private long dispatch() {
         long idle = MAX_IDLE_NANOS;
@@ -415,22 +479,25 @@ public class IggyKafkaProducer<K, V> implements Producer<K, V> {
             if (busy.contains(partition)) {
                 continue;
             }
-            long dueIn = entry.getValue().due - now;
-            if (lingers && dueIn > 0) {
+            Waiting waited = entry.getValue();
+            long dueIn = waited.due - now;
+            if (lingers && dueIn > 0 && waited.bytes < batchBytes) {
                 idle = Math.min(idle, dueIn);
                 continue;
             }
-            ArrayDeque<Pending> records = entry.getValue().records;
+            ArrayDeque<Pending> records = waited.records;
             List<Pending> group = new ArrayList<>();
             long bytes = 0;
-            while (!records.isEmpty() && (group.isEmpty() || bytes + records.peek().size <= MAX_REQUEST_BYTES)) {
+            while (!records.isEmpty() && (group.isEmpty() || bytes + records.peek().size <= maxRequestBytes)) {
                 Pending p = records.poll();
                 group.add(p);
                 bytes += p.size;
             }
             it.remove();
             if (!records.isEmpty()) {
-                leftover.put(partition, new Waiting(records, now));
+                waited.bytes -= bytes;
+                waited.due = now;
+                leftover.put(partition, waited);
             }
             waitingBytes -= bytes;
             start(partition, group);
@@ -470,9 +537,7 @@ public class IggyKafkaProducer<K, V> implements Producer<K, V> {
         long started = System.nanoTime();
         int count = messages.size();
         try {
-            Partitioning partitioning = requested.partition() == RecordMetadata.UNKNOWN_PARTITION
-                    ? Partitioning.balanced()
-                    : Partitioning.partitionId((long) requested.partition());
+            Partitioning partitioning = Partitioning.partitionId((long) requested.partition());
             sends.messages()
                     .sendMessages(connection.streamId(), TopicId.of(requested.topic()), partitioning, messages)
                     .whenComplete((response, error) -> queue.add(new Sent(
@@ -484,12 +549,12 @@ public class IggyKafkaProducer<K, V> implements Producer<K, V> {
 
     /** Completes a request's records, in order, on the sender thread, and frees its partition. */
     private void finish(Sent sent) {
-        TopicPartition requested = sent.requested;
-        TopicPartition tp = requested;
+        TopicPartition tp = sent.requested;
         Exception error = null;
+        boolean partitionGone = false;
         long baseOffset = -1;
         if (sent.messages > 0) {
-            busy.remove(requested);
+            busy.remove(tp);
             sending--;
             Throwable failure =
                     sent.error instanceof CompletionException ce && ce.getCause() != null ? ce.getCause() : sent.error;
@@ -497,24 +562,30 @@ public class IggyKafkaProducer<K, V> implements Producer<K, V> {
                 latencySensor.record(sent.nanos / 1_000_000.0);
                 SendMessagesResponse response = sent.response;
                 if (response != null && !response.confirmations().isEmpty()) {
-                    SendConfirmation confirmation = response.confirmations().get(0);
-                    baseOffset = confirmation.baseOffset().longValue();
-                    tp = new TopicPartition(
-                            tp.topic(), confirmation.partitionId().intValue());
+                    baseOffset = response.confirmations().get(0).baseOffset().longValue();
                 }
             } else {
+                partitionGone = failure instanceof IggyServerException server
+                        && server.getRawErrorCode() == IggyErrorCode.PARTITION_NOT_FOUND.getCode();
+                if (partitionGone) {
+                    connection.invalidate(tp.topic());
+                }
                 error = failure instanceof Exception e ? e : new KafkaException(failure);
                 abandonLostSend(error);
                 error = wrap(error);
             }
         }
         List<Pending> group = sent.group;
+        List<Pending> moving = new ArrayList<>();
         long bytes = 0;
         int index = 0;
         for (int i = 0; i < group.size(); i++) {
             Pending p = group.get(i);
             if (sent.unconverted[i] != null) {
-                notify(p, unknownOffset(requested, p), sent.unconverted[i]);
+                notify(p, unknownOffset(tp, p), sent.unconverted[i]);
+            } else if (partitionGone && p.movable) {
+                moving.add(p);
+                continue;
             } else {
                 RecordMetadata metadata = baseOffset < 0 ? unknownOffset(tp, p) : metadata(tp, p, baseOffset, index);
                 notify(p, metadata, error);
@@ -527,10 +598,25 @@ public class IggyKafkaProducer<K, V> implements Producer<K, V> {
         if (failed > 0) {
             errorSensor.record(failed);
         }
-        if (sent.messages > 0) {
-            (error == null ? sendSensor : errorSensor).record(sent.messages);
+        int completed = sent.messages - moving.size();
+        if (completed > 0) {
+            (error == null ? sendSensor : errorSensor).record(completed);
         }
-        release(group.size(), bytes);
+        release(group.size() - moving.size(), bytes);
+        moving.forEach(this::move);
+    }
+
+    /** Sends an unkeyed record to another partition, once, when the one it was sent to is gone. */
+    private void move(Pending p) {
+        TopicPartition tp;
+        try {
+            String topic = p.partition.topic();
+            tp = new TopicPartition(topic, unkeyedPartition(topic, partitionCount(topic), p.size));
+        } catch (RuntimeException e) {
+            complete(p, unknownOffset(p.partition, p), wrap(e));
+            return;
+        }
+        take(new Pending(tp, p.record, p.size, p.future, p.callback, false));
     }
 
     /**
@@ -750,13 +836,29 @@ public class IggyKafkaProducer<K, V> implements Producer<K, V> {
             SendMessagesResponse response,
             Throwable error) {}
 
-    /** A partition's records waiting to be sent, and the {@link System#nanoTime} their linger ends. */
-    private record Waiting(ArrayDeque<Pending> records, long due) {}
+    /** A partition's records waiting to be sent. */
+    private static final class Waiting {
+        private final ArrayDeque<Pending> records = new ArrayDeque<>();
+        private long bytes;
+        /** The {@link System#nanoTime} their linger ends. */
+        private long due;
 
+        Waiting(long due) {
+            this.due = due;
+        }
+
+        void add(Pending p) {
+            records.add(p);
+            bytes += p.size;
+        }
+    }
+
+    /** A record to send. {@code movable} records are unkeyed, and not yet moved off a deleted partition. */
     private record Pending(
             TopicPartition partition,
             KafkaRecord record,
             int size,
             CompletableFuture<RecordMetadata> future,
-            Callback callback) {}
+            Callback callback,
+            boolean movable) {}
 }
