@@ -14,7 +14,7 @@ The jar is not in any Maven repository. Build it with `mvn package` (see Buildin
 
 ## Configuration
 
-These Kafka settings work as they do in Kafka: `bootstrap.servers` (only the first entry is used), `key.serializer`, `value.serializer`, `key.deserializer`, `value.deserializer`, `client.id`, `linger.ms`, `buffer.memory`, `max.block.ms`, `metadata.max.age.ms`, `request.timeout.ms`, `group.id`, `enable.auto.commit`, `auto.commit.interval.ms`, `auto.offset.reset`, `max.poll.records` and `allow.auto.create.topics`.
+These Kafka settings work as they do in Kafka: `bootstrap.servers` (only the first entry is used), `key.serializer`, `value.serializer`, `key.deserializer`, `value.deserializer`, `client.id`, `linger.ms`, `batch.size` (see Storage format), `buffer.memory`, `max.block.ms`, `metadata.max.age.ms`, `request.timeout.ms`, `group.id`, `enable.auto.commit`, `auto.commit.interval.ms`, `auto.offset.reset`, `max.poll.records` and `allow.auto.create.topics`.
 
 `fetch.max.wait.ms` (default 500) is how long the server holds a read open when there is nothing new, as in Kafka. Iggy answers as soon as one record arrives, so `fetch.min.bytes` is not used. Iggy caps the wait at its `sharding.deferred_poll_max_wait`, 30 s by default, and this library refuses values above 30 s.
 
@@ -55,7 +55,7 @@ Records are stored the way the Iggy Kafka gateway stores them (`gateways/kafka/d
 - The record timestamp is kept and read back as `CreateTime`.
 - Keyed records go to `murmur2(key) % partitions`, the same partition Kafka would pick. The partition count is refreshed every `metadata.max.age.ms`, so partitions added on the server get used.
 - Unkeyed records stick to one partition until `batch.size` bytes (16384 by default) have gone to it, then move to another chosen at random, as Kafka's default partitioner does without its adaptive weighting.
-- When `batch.size` is set, one send request carries at most that many bytes of a partition's records, and at least one record, so `0` sends each record alone. When it is not set, a request carries up to 4 MiB: an Iggy request holds one partition, where a Kafka request holds batches for many, so Kafka's 16384 byte default would mean many more round trips.
+- When `batch.size` is set, one send request carries at most that many bytes of a partition's records (4 MiB at most), and at least one record, so `0` sends each record alone. When it is not set, a request carries up to 4 MiB: an Iggy request holds one partition, where a Kafka request holds batches for many, so Kafka's 16384 byte default would mean many more round trips.
 - `subscribe()` joins an Iggy consumer group named after `group.id`. Iggy assigns the partitions, and changes reach a `ConsumerRebalanceListener` during `poll()`.
 - A committed offset means the next offset to read, as in Kafka. Iggy stores the last consumed offset, and the client converts between the two.
 
