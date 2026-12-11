@@ -139,12 +139,20 @@ final class IggyKafkaConfig {
                 servers.add(new Server(entry, 8090));
                 continue;
             }
-            String port = entry.substring(colon + 1);
-            try {
-                servers.add(new Server(entry.substring(0, colon), Integer.parseInt(port)));
-            } catch (NumberFormatException e) {
-                throw new ConfigException("bootstrap.servers", value, "port " + port + " is not a number");
+            if (colon == 0) {
+                throw new ConfigException("bootstrap.servers", value, entry + " has no host");
             }
+            int port;
+            try {
+                port = Integer.parseInt(entry.substring(colon + 1));
+            } catch (NumberFormatException e) {
+                throw new ConfigException("bootstrap.servers", value, "the port of " + entry + " is not a number");
+            }
+            if (port < 1 || port > 65_535) {
+                throw new ConfigException(
+                        "bootstrap.servers", value, "the port of " + entry + " is not between 1 and 65535");
+            }
+            servers.add(new Server(entry.substring(0, colon), port));
         }
         if (servers.isEmpty()) {
             throw new ConfigException("bootstrap.servers", value, "must name at least one server");

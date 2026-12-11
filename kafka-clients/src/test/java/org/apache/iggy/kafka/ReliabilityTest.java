@@ -21,11 +21,13 @@ package org.apache.iggy.kafka;
 
 import com.github.dockerjava.api.model.Capability;
 import com.github.dockerjava.api.model.Ulimit;
+import org.apache.iggy.exception.IggyAuthenticationException;
 import org.apache.kafka.clients.consumer.ConsumerRebalanceListener;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.producer.Producer;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.clients.producer.RecordMetadata;
+import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.serialization.StringSerializer;
@@ -53,6 +55,8 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Failure, concurrency and group membership cases, on a server of their own. */
@@ -417,6 +421,28 @@ class ReliabilityTest {
         } finally {
             members.forEach(IggyKafkaConsumer::close);
         }
+    }
+
+    @Test
+    void wrongPasswordIsReportedWhenAnotherServerIsDown() {
+        Properties props = producerProps(1);
+        props.put("bootstrap.servers", "127.0.0.1:1," + bootstrap);
+        props.put("iggy.password", "wrong");
+        KafkaException e = assertThrows(KafkaException.class, () -> new IggyKafkaProducer<String, String>(props));
+        assertInstanceOf(IggyAuthenticationException.class, e.getCause());
+    }
+
+    @Test
+    void everyUnreachableServerIsReportedPromptly() {
+        Properties props = producerProps(1);
+        props.put("bootstrap.servers", "127.0.0.1:1,127.0.0.1:2");
+        long start = System.nanoTime();
+        KafkaException e = assertThrows(KafkaException.class, () -> new IggyKafkaProducer<String, String>(props));
+        long tookMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+        assertTrue(e.getMessage().contains("127.0.0.1:1, 127.0.0.1:2"), e.getMessage());
+        assertEquals(1, e.getSuppressed().length);
+        assertTrue(e.getSuppressed()[0].getMessage().contains("127.0.0.1:2"), e.getSuppressed()[0].getMessage());
+        assertTrue(tookMs < 2000, "two refused connections took " + tookMs + " ms");
     }
 
     @Test

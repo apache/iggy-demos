@@ -53,4 +53,12 @@ class IggyKafkaConfigTest {
         assertThrows(
                 ConfigException.class, () -> new IggyKafkaConfig(Map.of("bootstrap.servers", "a:1,b:x")).servers());
     }
+
+    @Test
+    void mistypedBootstrapServersAreRefused() {
+        for (String servers : List.of(":8090,b:8090", "a:0,b:8090", "a:65536", "a:-1", "a:")) {
+            IggyKafkaConfig config = new IggyKafkaConfig(Map.of("bootstrap.servers", servers));
+            assertThrows(ConfigException.class, config::servers, servers);
+        }
+    }
 }
