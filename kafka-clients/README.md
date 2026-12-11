@@ -18,7 +18,7 @@ These Kafka settings work as they do in Kafka: `bootstrap.servers` (only the fir
 
 `fetch.max.wait.ms` (default 500) is how long the server holds a read open when there is nothing new, as in Kafka. Iggy answers as soon as one record arrives, so `fetch.min.bytes` is not used. Iggy caps the wait at its `sharding.deferred_poll_max_wait`, 30 s by default, and this library refuses values above 30 s.
 
-`max.partition.fetch.bytes` (default 1 MiB) is the byte limit of each read. In the default reader mode one read covers all of a topic's partitions, and the Iggy reader prefetches up to 32 reads ahead per topic, so a consumer can hold about 32 MiB per subscribed topic. In loop mode it caps each fetch from a partition, approximately: Iggy counts a request in messages, so the client sizes each request from the mean payload size of the partition's last fetch. Keys and headers are not counted.
+`max.partition.fetch.bytes` (default 1 MiB) is the byte limit of each read. In the default reader mode one read covers all of a topic's partitions, and with the defaults the Iggy reader prefetches up to 3 reads per topic. The consumer also buffers records for each assigned partition: up to `iggy.fetch.max.records` records or `max.partition.fetch.bytes`, plus one more read. With the defaults that is about 3 MiB per topic plus up to 2 MiB per assigned partition. In loop mode it caps each fetch from a partition, approximately: Iggy counts a request in messages, so the client sizes each request from the mean payload size of the partition's last fetch. Keys and headers are not counted.
 
 Settings specific to Iggy:
 
@@ -100,7 +100,7 @@ Nothing is exported over JMX.
 - A consumer cannot commit offsets for a group it has not joined, as Kafka allows for an empty group. `commitSync` throws `UnsupportedOperationException`, because Iggy 0.10.0 only stores a group offset from the member that owns the partition.
 - `commitAsync` commits on the calling thread and runs its callback before it returns.
 - `offsetsForTimes()` searches by Iggy append time, not by record timestamp.
-- In reader mode, `fetch-total` counts the batches the readers delivered, not requests, because the reader decides when to read. A paused partition still receives batches. Its topic's reader stops reading while that partition holds `iggy.fetch.max.records` records, which also holds back the topic's other partitions.
+- In reader mode, `fetch-total` counts the batches the readers delivered, not requests, because the reader decides when to read. A paused partition still receives batches. A topic's reader stops while any of its partitions, paused or not, has `iggy.fetch.max.records` records or `max.partition.fetch.bytes` buffered, which also holds back the topic's other partitions.
 - In reader mode, a subscribed consumer joins each topic's group through the SDK's reader, which follows the member's assignment. A partition that moves to another member is still drained from what this consumer buffered, and is then revoked.
 - In loop mode, `poll()` sends one request per assigned partition in turn, then sleeps `iggy.poll.idle.ms` if nothing came back. An idle consumer on many partitions keeps sending requests, and after a quiet spell a record can take up to that sleep plus a pass over the partitions to arrive.
 - `currentLag()` is empty until the first fetch from the partition, then reports the lag as of the latest fetch. `subscribe(SubscriptionPattern)` is unsupported.

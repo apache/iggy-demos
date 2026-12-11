@@ -70,7 +70,6 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Properties;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
@@ -107,6 +106,13 @@ public class IggyKafkaConsumer<K, V> implements org.apache.kafka.clients.consume
     private static final Consumer PROBE = Consumer.of(0L);
     /** Iggy's default {@code sharding.deferred_poll_max_wait}; a server can admit less. */
     private static final long MAX_FETCH_WAIT_MS = 30_000;
+    /**
+     * The shortest wait of a read. With none, the SDK reader pauses for 1 s after an empty read, and
+     * with a very short one it reads an idle topic without a break. A record ends the wait at once.
+     */
+    private static final long MIN_FETCH_WAIT_MS = 20;
+    /** The byte limit of a read is a u32 in the Iggy protocol. */
+    private static final long MAX_FETCH_BYTES = 0xFFFF_FFFFL;
 
     private final IggyConnection connection;
     private final Deserializer<K> keyDeserializer;
@@ -145,9 +151,6 @@ public class IggyKafkaConsumer<K, V> implements org.apache.kafka.clients.consume
     private int fetchCursor;
 
     private final AtomicBoolean wakeup = new AtomicBoolean();
-    /** Completed by {@link #wakeup}, so a wait on the readers ends at once. */
-    private volatile CompletableFuture<Void> wakeSignal = new CompletableFuture<>();
-
     private final AtomicLong currentThread = new AtomicLong(NO_THREAD);
     private int refCount;
     private volatile boolean closed;
@@ -179,7 +182,8 @@ public class IggyKafkaConsumer<K, V> implements org.apache.kafka.clients.consume
         this.autoOffsetReset = config.string("auto.offset.reset", "latest").toLowerCase();
         this.maxPollRecords = config.intValue("max.poll.records", 500);
         this.fetchMaxRecords = config.intValue("iggy.fetch.max.records", 5000);
-        this.maxPartitionFetchBytes = config.longValue("max.partition.fetch.bytes", 1024 * 1024L);
+        this.maxPartitionFetchBytes = Math.max(
+                DeferredPollOptions.MIN_MAX_BYTES, config.longValue("max.partition.fetch.bytes", 1024 * 1024L));
         this.assignmentRefreshMs = config.longValue("iggy.assignment.refresh.ms", 1000);
         this.pollIdleMs = Math.max(0, config.longValue("iggy.poll.idle.ms", 20));
         this.autoCreateTopics = config.bool("allow.auto.create.topics", true) && config.autoCreateTopics();
@@ -197,13 +201,21 @@ public class IggyKafkaConsumer<K, V> implements org.apache.kafka.clients.consume
             throw new org.apache.kafka.common.config.ConfigException(
                     "fetch.max.wait.ms", fetchMaxWaitMs, "must be between 0 and " + MAX_FETCH_WAIT_MS);
         }
+        if (fetchMaxRecords < 1) {
+            throw new org.apache.kafka.common.config.ConfigException(
+                    "iggy.fetch.max.records", fetchMaxRecords, "must be at least 1");
+        }
+        if (maxPartitionFetchBytes > MAX_FETCH_BYTES) {
+            throw new org.apache.kafka.common.config.ConfigException(
+                    "max.partition.fetch.bytes", maxPartitionFetchBytes, "must be no more than " + MAX_FETCH_BYTES);
+        }
         this.connection = new IggyConnection(config);
         this.fetcher = mode.equals("reader")
                 ? new ReaderFetcher(
                         connection,
                         fetchMaxRecords,
-                        Duration.ofMillis(fetchMaxWaitMs),
-                        Math.max(DeferredPollOptions.MIN_MAX_BYTES, maxPartitionFetchBytes))
+                        Duration.ofMillis(Math.max(MIN_FETCH_WAIT_MS, fetchMaxWaitMs)),
+                        maxPartitionFetchBytes)
                 : null;
         this.metrics = new ClientMetrics(config.string("client.id", "iggy-consumer"));
         this.consumedSensor = metrics.totalAndRate(FETCH_GROUP, "records-consumed", "records consumed");
@@ -617,7 +629,7 @@ public class IggyKafkaConsumer<K, V> implements org.apache.kafka.clients.consume
                 break;
             }
             if (!wakeup.get()) {
-                fetcher.await(Math.max(1, Math.min(remaining, untilNextChore(now))), wakeSignal);
+                fetcher.await(Math.max(1, Math.min(remaining, untilNextChore(now))));
             }
         } while (System.currentTimeMillis() < deadline);
         return ConsumerRecords.empty();
@@ -639,9 +651,22 @@ public class IggyKafkaConsumer<K, V> implements org.apache.kafka.clients.consume
     private void placeReaders() {
         for (Map.Entry<TopicPartition, PartitionState> entry : assignment.entrySet()) {
             PartitionState state = entry.getValue();
-            if (!state.readerPlaced) {
-                long position = position(entry.getKey(), state);
-                state.readerPlaced = fetcher.seek(entry.getKey(), position, this::deliver);
+            // A stopped partition is resumed once its buffered records are returned, so an error that
+            // comes back every time does not keep poll from returning them.
+            if (state.readerPlaced && !(state.readStopped && state.buffer.isEmpty())) {
+                continue;
+            }
+            try {
+                position(entry.getKey(), state);
+            } catch (KafkaException e) {
+                if (manualAssignment && IggyConnection.isGone(e)) {
+                    continue; // The topic was deleted; it may be created again.
+                }
+                throw e;
+            }
+            state.readerPlaced = fetcher.seek(entry.getKey(), state.nextRead(), this::deliver);
+            if (state.readerPlaced) {
+                state.readStopped = false;
             }
         }
     }
@@ -659,16 +684,14 @@ public class IggyKafkaConsumer<K, V> implements org.apache.kafka.clients.consume
         fetchSensor.record(1);
         BigInteger last = polled.currentOffset();
         state.logEndOffset = last.signum() > 0 || !polled.messages().isEmpty() ? last.longValue() + 1 : 0L;
-        long expected = state.buffer.isEmpty()
-                ? state.position
-                : state.buffer.peekLast().header().offset().longValue() + 1;
+        long expected = state.nextRead();
         long bytes = 0;
         int added = 0;
         for (Message message : polled.messages()) {
             long offset = message.header().offset().longValue();
             // A gap is fine: retention may have removed the messages in between.
             if (offset >= expected) {
-                state.buffer.addLast(message);
+                state.add(message);
                 bytes += message.payload().length;
                 added++;
                 expected = offset + 1;
@@ -681,7 +704,16 @@ public class IggyKafkaConsumer<K, V> implements org.apache.kafka.clients.consume
     }
 
     private void readFailed(String topic, Throwable error) {
-        if (ReaderFetcher.isGone(error)) {
+        boolean gone = ReaderFetcher.isGone(error);
+        boolean newHistory = ReaderFetcher.isHistoryGone(error) || (gone && manualAssignment);
+        ReaderFetcher.failedPartition(topic, error).map(assignment::get).ifPresent(state -> {
+            if (newHistory) {
+                state.reset();
+            } else {
+                state.readStopped = true;
+            }
+        });
+        if (gone) {
             nextAssignmentRefresh = 0; // The topic or partition went away; the next refresh catches up.
             return;
         }
@@ -689,13 +721,15 @@ public class IggyKafkaConsumer<K, V> implements org.apache.kafka.clients.consume
     }
 
     /**
-     * Whether a topic's reader must wait: a paused partition still receives batches, so reading
-     * stops while one of them holds a full fetch, as Kafka stops fetching for it.
+     * Whether a topic's reader must wait: reading stops while one of the topic's partitions holds a
+     * full fetch, by count or bytes, so the buffers stay bounded when poll falls behind or a
+     * partition is paused.
      */
     private boolean heldBack(String topic) {
         for (Map.Entry<TopicPartition, PartitionState> entry : assignment.entrySet()) {
             PartitionState state = entry.getValue();
-            if (state.paused && entry.getKey().topic().equals(topic) && state.buffer.size() >= fetchMaxRecords) {
+            if (entry.getKey().topic().equals(topic)
+                    && (state.buffer.size() >= fetchMaxRecords || state.bufferedBytes >= maxPartitionFetchBytes)) {
                 return true;
             }
         }
@@ -742,7 +776,7 @@ public class IggyKafkaConsumer<K, V> implements org.apache.kafka.clients.consume
                             tp, offset, "Error deserializing record at offset " + offset + " of " + tp, e);
                     break;
                 }
-                state.buffer.pollFirst();
+                state.removeFirst();
                 state.position = offset + 1;
             }
             if (state.revoking && state.buffer.isEmpty()) {
@@ -811,7 +845,7 @@ public class IggyKafkaConsumer<K, V> implements org.apache.kafka.clients.consume
         long bytes = 0;
         for (Message message : polled.messages()) {
             if (message.header().offset().longValue() >= position) {
-                state.buffer.addLast(message);
+                state.add(message);
                 bytes += message.payload().length;
             }
         }
@@ -1351,7 +1385,9 @@ public class IggyKafkaConsumer<K, V> implements org.apache.kafka.clients.consume
     @Override
     public void wakeup() {
         wakeup.set(true);
-        wakeSignal.complete(null);
+        if (fetcher != null) {
+            fetcher.wake();
+        }
     }
 
     @Override
@@ -1411,9 +1447,6 @@ public class IggyKafkaConsumer<K, V> implements org.apache.kafka.clients.consume
     }
 
     private void checkWakeup() {
-        if (wakeSignal.isDone()) {
-            wakeSignal = new CompletableFuture<>();
-        }
         if (wakeup.getAndSet(false)) {
             throw new WakeupException();
         }
@@ -1486,13 +1519,41 @@ public class IggyKafkaConsumer<K, V> implements org.apache.kafka.clients.consume
         org.apache.kafka.common.MetricName lagMetric;
         /** Fetched records from {@code position} on, not yet returned by poll. */
         final java.util.ArrayDeque<Message> buffer = new java.util.ArrayDeque<>();
+        /** Payload bytes of the records in {@code buffer}. */
+        long bufferedBytes;
         /** Whether this partition's reader was pointed at {@code position}; reader mode only. */
         boolean readerPlaced;
+        /** A read error may have stopped the reader for this partition, which only a seek resumes. */
+        boolean readStopped;
 
         void moveTo(long offset) {
+            reset();
             position = offset;
+        }
+
+        /** Forgets the position, for a partition whose offsets no longer mean what they did. */
+        void reset() {
+            position = null;
             buffer.clear();
+            bufferedBytes = 0;
             readerPlaced = false;
+            readStopped = false;
+        }
+
+        /** The offset after the last buffered record, or {@code position} with nothing buffered. */
+        long nextRead() {
+            return buffer.isEmpty()
+                    ? position
+                    : buffer.peekLast().header().offset().longValue() + 1;
+        }
+
+        void add(Message message) {
+            buffer.addLast(message);
+            bufferedBytes += message.payload().length;
+        }
+
+        void removeFirst() {
+            bufferedBytes -= buffer.removeFirst().payload().length;
         }
     }
 }
