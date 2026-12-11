@@ -42,7 +42,7 @@ services:
     networks:
       - iggy-mcp-demo
     ports:
-      - ${IGGY_TCP_PORT:-8090}:8090
+      - 127.0.0.1:${IGGY_TCP_PORT:-8090}:8090
 
 networks:
   iggy-mcp-demo:
