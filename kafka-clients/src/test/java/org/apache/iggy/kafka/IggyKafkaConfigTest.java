@@ -19,11 +19,14 @@
 
 package org.apache.iggy.kafka;
 
+import org.apache.iggy.kafka.IggyKafkaConfig.Server;
 import org.apache.kafka.common.config.ConfigException;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -39,5 +42,23 @@ class IggyKafkaConfigTest {
         assertTrue(config.bool("typed", false));
         assertTrue(config.bool("missing", true));
         assertThrows(ConfigException.class, () -> config.bool("typo", true));
+    }
+
+    @Test
+    void everyBootstrapServerIsKept() {
+        var servers = List.of(new Server("a", 1), new Server("b", 8090), new Server("c", 3));
+        assertEquals(servers, new IggyKafkaConfig(Map.of("bootstrap.servers", " a:1, b ,,c:3")).servers());
+        assertEquals(servers, new IggyKafkaConfig(Map.of("bootstrap.servers", List.of("a:1", "b", "c:3"))).servers());
+        assertThrows(ConfigException.class, () -> new IggyKafkaConfig(Map.of("bootstrap.servers", " , ")).servers());
+        assertThrows(
+                ConfigException.class, () -> new IggyKafkaConfig(Map.of("bootstrap.servers", "a:1,b:x")).servers());
+    }
+
+    @Test
+    void mistypedBootstrapServersAreRefused() {
+        for (String servers : List.of(":8090,b:8090", "a:0,b:8090", "a:65536", "a:-1", "a:")) {
+            IggyKafkaConfig config = new IggyKafkaConfig(Map.of("bootstrap.servers", servers));
+            assertThrows(ConfigException.class, config::servers, servers);
+        }
     }
 }

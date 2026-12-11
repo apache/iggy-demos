@@ -24,10 +24,12 @@ import org.apache.iggy.client.async.tcp.AsyncIggyTcpClient;
 import org.apache.iggy.client.blocking.tcp.IggyTcpClient;
 import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.consumeroffset.ConsumerOffsetInfo;
+import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.identifier.ConsumerId;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
+import org.apache.iggy.kafka.IggyKafkaConfig.Server;
 import org.apache.iggy.message.Message;
 import org.apache.iggy.message.PolledMessages;
 import org.apache.iggy.message.PollingStrategy;
@@ -49,9 +51,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
 
 /**
@@ -70,6 +74,13 @@ final class IggyConnection implements AutoCloseable {
      */
     private static final Set<Integer> GONE = Set.of(1009, 1010, 2010, 2011, 3007, 5000, 5003, 5006);
 
+    /** Iggy's errors for a login that every server of a cluster would refuse: wrong credentials or an inactive user. */
+    private static final Set<Integer> LOGIN_REFUSED = Set.of(
+            IggyErrorCode.INVALID_CREDENTIALS.getCode(),
+            IggyErrorCode.INVALID_USERNAME.getCode(),
+            IggyErrorCode.INVALID_PASSWORD.getCode(),
+            IggyErrorCode.USER_INACTIVE.getCode());
+
     /** How long {@link #openAsync} waits to connect and log in. */
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(30);
 
@@ -82,6 +93,7 @@ final class IggyConnection implements AutoCloseable {
     private final Duration requestTimeout;
 
     private final IggyTcpClient client;
+    private final Server server;
     private final StreamId streamId;
     private final Map<String, CachedCount> partitionCounts = new ConcurrentHashMap<>();
     private final long metadataMaxAgeMs;
@@ -99,24 +111,61 @@ final class IggyConnection implements AutoCloseable {
             throw new ConfigException("request.timeout.ms", rawTimeout, "must be greater than 0 for Iggy");
         }
         this.requestTimeout = rawTimeout == null ? null : Duration.ofMillis(requestTimeout);
-        try {
-            var builder = IggyTcpClient.builder()
-                    .host(config.host())
-                    .port(config.port())
-                    .credentials(security.username(), security.password());
-            if (this.requestTimeout != null) {
-                builder.requestTimeout(this.requestTimeout);
+        Connected<IggyTcpClient> connected = connectToFirst(config.servers(), this::connect);
+        this.client = connected.client();
+        this.server = connected.server();
+    }
+
+    private IggyTcpClient connect(Server target) {
+        // No quiet period, as it would hold up every close, and each server that fails, for two seconds.
+        var builder = IggyTcpClient.builder()
+                .host(target.host())
+                .port(target.port())
+                .credentials(security.username(), security.password())
+                .shutdownQuietPeriod(Duration.ZERO);
+        if (requestTimeout != null) {
+            builder.requestTimeout(requestTimeout);
+        }
+        if (security.tls()) {
+            builder.enableTls();
+            if (security.trustedCertificates() != null) {
+                builder.tlsCertificate(security.trustedCertificates());
             }
-            if (security.tls()) {
-                builder.enableTls();
-                if (security.trustedCertificates() != null) {
-                    builder.tlsCertificate(security.trustedCertificates());
+        }
+        return builder.buildAndLogin();
+    }
+
+    /**
+     * Connects to the first server that answers. A refused login is reported at once, as another server
+     * would refuse it too. When every server fails, the first failure is the cause, and the others are
+     * suppressed.
+     */
+    private static <T> Connected<T> connectToFirst(List<Server> servers, Function<Server, T> connect) {
+        KafkaException failure = null;
+        for (Server target : servers) {
+            try {
+                return new Connected<>(target, connect.apply(target));
+            } catch (InterruptException e) {
+                throw e;
+            } catch (RuntimeException e) {
+                if (e instanceof IggyServerException refused && LOGIN_REFUSED.contains(refused.getRawErrorCode())) {
+                    throw new KafkaException("Iggy at " + target + " refused the login", e);
+                }
+                if (failure == null) {
+                    failure = new KafkaException("Failed to connect to Iggy at " + servers, e);
+                } else {
+                    failure.addSuppressed(new KafkaException("Failed to connect to Iggy at " + target, e));
                 }
             }
-            this.client = builder.buildAndLogin();
-        } catch (RuntimeException e) {
-            throw new KafkaException("Failed to connect to Iggy at " + config.host() + ":" + config.port(), e);
         }
+        throw failure;
+    }
+
+    private record Connected<T>(Server server, T client) {}
+
+    /** The bootstrap server the shared client connected to. */
+    Server server() {
+        return server;
     }
 
     /** Runs one call against the shared client. The blocking client is not shared concurrently. */
@@ -131,16 +180,26 @@ final class IggyConnection implements AutoCloseable {
     }
 
     /**
-     * Opens a second, asynchronous connection with the same address, credentials, TLS and request
+     * Opens a second, asynchronous connection with the same servers, credentials, TLS and request
      * timeout. Its calls are not serialised: up to {@code maxPending} can be in flight together, which
      * the blocking client above cannot do through {@link #call}. The caller closes it.
      */
     AsyncIggyTcpClient openAsync(int maxPending, long maxPendingBytes) {
+        // The server the shared client reached first, then the rest in their configured order.
+        List<Server> servers = new ArrayList<>(config.servers());
+        servers.remove(server);
+        servers.add(0, server);
+        return connectToFirst(servers, target -> connectAsync(target, maxPending, maxPendingBytes))
+                .client();
+    }
+
+    private AsyncIggyTcpClient connectAsync(Server target, int maxPending, long maxPendingBytes) {
         var builder = AsyncIggyTcpClient.builder()
-                .host(config.host())
-                .port(config.port())
+                .host(target.host())
+                .port(target.port())
                 .credentials(security.username(), security.password())
-                .pendingOperations(maxPending, maxPendingBytes);
+                .pendingOperations(maxPending, maxPendingBytes)
+                .shutdownQuietPeriod(Duration.ZERO);
         if (requestTimeout != null) {
             builder.requestTimeout(requestTimeout);
         }
@@ -150,15 +209,24 @@ final class IggyConnection implements AutoCloseable {
                 builder.tlsCertificate(security.trustedCertificates());
             }
         }
+        CompletableFuture<AsyncIggyTcpClient> connecting = builder.buildAndLogin();
         try {
-            return builder.buildAndLogin().get(CONNECT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            return connecting.get(CONNECT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
+            closeWhenConnected(connecting);
             Thread.currentThread().interrupt();
             throw new InterruptException(e);
-        } catch (ExecutionException | java.util.concurrent.TimeoutException | RuntimeException e) {
-            Throwable cause = e instanceof ExecutionException ? e.getCause() : e;
-            throw new KafkaException("Failed to connect to Iggy at " + config.host() + ":" + config.port(), cause);
+        } catch (TimeoutException e) {
+            closeWhenConnected(connecting);
+            throw new KafkaException("No answer in " + CONNECT_TIMEOUT.toSeconds() + " seconds", e);
+        } catch (ExecutionException e) {
+            throw e.getCause() instanceof RuntimeException cause ? cause : new KafkaException(e.getCause());
         }
+    }
+
+    /** Closes a client that finishes connecting after its caller gave up on it. */
+    private static void closeWhenConnected(CompletableFuture<AsyncIggyTcpClient> connecting) {
+        connecting.thenAccept(AsyncIggyTcpClient::close);
     }
 
     /** Whether an error from {@link #call} says the thing addressed does not exist. */
