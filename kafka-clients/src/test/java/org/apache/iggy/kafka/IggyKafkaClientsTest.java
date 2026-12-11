@@ -54,9 +54,11 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
@@ -829,6 +831,106 @@ class IggyKafkaClientsTest {
             long millis = System.currentTimeMillis() - started;
             waker.join();
             assertTrue(millis < 2_000, "wakeup took " + millis + " ms");
+        }
+    }
+
+    @Test
+    void pipelinedSendsKeepOrderWithinEachPartition() throws Exception {
+        String topic = topic();
+        int partitions = 8;
+        int perPartition = 500;
+        Properties props = producerProps(partitions);
+        props.put("linger.ms", "0");
+        props.put(IggyKafkaProducer.MAX_IN_FLIGHT, "8");
+        List<List<Future<RecordMetadata>>> sent = new ArrayList<>();
+        for (int p = 0; p < partitions; p++) {
+            sent.add(new ArrayList<>());
+        }
+        try (Producer<String, String> producer = new IggyKafkaProducer<>(props)) {
+            // Interleaved over the partitions, so several partitions have requests in flight together.
+            for (int i = 0; i < perPartition; i++) {
+                for (int p = 0; p < partitions; p++) {
+                    sent.get(p).add(producer.send(new ProducerRecord<>(topic, p, null, p + "-" + i)));
+                }
+            }
+            producer.flush();
+        }
+        for (int p = 0; p < partitions; p++) {
+            for (int i = 0; i < perPartition; i++) {
+                RecordMetadata metadata = sent.get(p).get(i).get();
+                assertEquals(p, metadata.partition());
+                assertEquals(i, metadata.offset(), "offset of record " + i + " on partition " + p);
+            }
+        }
+        try (var consumer = new IggyKafkaConsumer<String, String>(consumerProps(null))) {
+            List<TopicPartition> all = new ArrayList<>();
+            for (int p = 0; p < partitions; p++) {
+                all.add(new TopicPartition(topic, p));
+            }
+            consumer.assign(all);
+            List<ConsumerRecord<String, String>> records = drain(consumer, partitions * perPartition);
+            assertEquals(partitions * perPartition, records.size());
+            int[] next = new int[partitions];
+            for (ConsumerRecord<String, String> r : records) {
+                assertEquals(r.partition() + "-" + next[r.partition()], r.value());
+                assertEquals(next[r.partition()], r.offset());
+                next[r.partition()]++;
+            }
+        }
+    }
+
+    @Test
+    void lingerAppliesWhileOtherPartitionsFinishSends() throws Exception {
+        String topic = topic();
+        Properties props = producerProps(2);
+        props.put("linger.ms", "1000");
+        try (Producer<String, String> producer = new IggyKafkaProducer<>(props)) {
+            producer.partitionsFor(topic); // create the topic first
+            AtomicReference<Future<RecordMetadata>> second = new AtomicReference<>();
+            AtomicLong secondSent = new AtomicLong();
+            CountDownLatch secondSubmitted = new CountDownLatch(1);
+            // The callback runs on the sender thread as it takes the first send's result.
+            producer.send(new ProducerRecord<>(topic, 0, null, "first"), (m, e) -> {
+                        secondSent.set(System.nanoTime());
+                        second.set(producer.send(new ProducerRecord<>(topic, 1, null, "second")));
+                        secondSubmitted.countDown();
+                    })
+                    .get(30, TimeUnit.SECONDS);
+            assertTrue(secondSubmitted.await(30, TimeUnit.SECONDS));
+            second.get().get(30, TimeUnit.SECONDS);
+            long waitedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - secondSent.get());
+            assertTrue(waitedMs >= 900, "the second record waited linger.ms, not " + waitedMs + " ms");
+        }
+    }
+
+    @Test
+    void busyPartitionDoesNotHoldUpTheOthers() throws Exception {
+        String topic = topic();
+        Properties props = producerProps(2);
+        props.put(IggyKafkaProducer.MAX_IN_FLIGHT, "1");
+        List<Integer> completed = new CopyOnWriteArrayList<>();
+        String megabyte = "x".repeat(1024 * 1024);
+        try (Producer<String, String> producer = new IggyKafkaProducer<>(props)) {
+            producer.partitionsFor(topic); // create the topic first
+            for (int i = 0; i < 20; i++) { // several requests' worth
+                producer.send(new ProducerRecord<>(topic, 0, null, megabyte), (m, e) -> completed.add(0));
+            }
+            producer.send(new ProducerRecord<>(topic, 1, null, "small"), (m, e) -> completed.add(1));
+            producer.flush();
+        }
+        assertEquals(21, completed.size());
+        assertTrue(completed.indexOf(1) < 20, "partition 1 is sent before the last of partition 0");
+    }
+
+    @Test
+    void maxInFlightMustBeInRange() {
+        for (String value : List.of("0", "257", "-1")) {
+            Properties props = producerProps(1);
+            props.put(IggyKafkaProducer.MAX_IN_FLIGHT, value);
+            assertThrows(
+                    org.apache.kafka.common.config.ConfigException.class,
+                    () -> new IggyKafkaProducer<String, String>(props),
+                    value);
         }
     }
 

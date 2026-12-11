@@ -20,6 +20,7 @@
 package org.apache.iggy.kafka;
 
 import org.apache.iggy.client.async.reader.PartitionReaderBuilder;
+import org.apache.iggy.client.async.tcp.AsyncIggyTcpClient;
 import org.apache.iggy.client.blocking.tcp.IggyTcpClient;
 import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.consumeroffset.ConsumerOffsetInfo;
@@ -39,6 +40,7 @@ import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.PartitionInfo;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.config.ConfigException;
+import org.apache.kafka.common.errors.InterruptException;
 import org.apache.kafka.common.errors.UnknownTopicOrPartitionException;
 
 import java.time.Duration;
@@ -48,14 +50,16 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
 /**
  * One logged-in Iggy TCP client plus the topic metadata the Kafka facades need.
  *
  * <p>Every Kafka topic maps to an Iggy topic of the same name inside a single configured stream.
- * Access to the underlying client is serialised, so the producer's caller threads and its sender
- * thread can share one connection.
+ * Access to the underlying client is serialised, so the producer's caller threads can share one
+ * connection.
  */
 final class IggyConnection implements AutoCloseable {
 
@@ -66,10 +70,17 @@ final class IggyConnection implements AutoCloseable {
      */
     private static final Set<Integer> GONE = Set.of(1009, 1010, 2010, 2011, 3007, 5000, 5003, 5006);
 
+    /** How long {@link #openAsync} waits to connect and log in. */
+    private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(30);
+
     /** A plain consumer for reads that touch no group state. */
     private static final Consumer PROBE = Consumer.of(0L);
 
     private final IggyKafkaConfig config;
+    private final Security security;
+    /** The configured request.timeout.ms, or null for the SDK's default. */
+    private final Duration requestTimeout;
+
     private final IggyTcpClient client;
     private final StreamId streamId;
     private final Map<String, CachedCount> partitionCounts = new ConcurrentHashMap<>();
@@ -80,20 +91,21 @@ final class IggyConnection implements AutoCloseable {
         this.config = config;
         this.streamId = StreamId.of(config.stream());
         this.metadataMaxAgeMs = config.longValue("metadata.max.age.ms", 300_000);
-        Security security = Security.from(config);
+        this.security = Security.from(config);
         Object rawTimeout = config.raw("request.timeout.ms");
         long requestTimeout = config.longValue("request.timeout.ms", -1);
         if (rawTimeout != null && requestTimeout <= 0) {
             // Checked here, not left to the SDK, so it is not reported as a failed connection.
             throw new ConfigException("request.timeout.ms", rawTimeout, "must be greater than 0 for Iggy");
         }
+        this.requestTimeout = rawTimeout == null ? null : Duration.ofMillis(requestTimeout);
         try {
             var builder = IggyTcpClient.builder()
                     .host(config.host())
                     .port(config.port())
                     .credentials(security.username(), security.password());
-            if (rawTimeout != null) {
-                builder.requestTimeout(Duration.ofMillis(requestTimeout));
+            if (this.requestTimeout != null) {
+                builder.requestTimeout(this.requestTimeout);
             }
             if (security.tls()) {
                 builder.enableTls();
@@ -115,6 +127,37 @@ final class IggyConnection implements AutoCloseable {
             throw e;
         } catch (RuntimeException e) {
             throw new KafkaException(e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Opens a second, asynchronous connection with the same address, credentials, TLS and request
+     * timeout. Its calls are not serialised: up to {@code maxPending} can be in flight together, which
+     * the blocking client above cannot do through {@link #call}. The caller closes it.
+     */
+    AsyncIggyTcpClient openAsync(int maxPending, long maxPendingBytes) {
+        var builder = AsyncIggyTcpClient.builder()
+                .host(config.host())
+                .port(config.port())
+                .credentials(security.username(), security.password())
+                .pendingOperations(maxPending, maxPendingBytes);
+        if (requestTimeout != null) {
+            builder.requestTimeout(requestTimeout);
+        }
+        if (security.tls()) {
+            builder.enableTls();
+            if (security.trustedCertificates() != null) {
+                builder.tlsCertificate(security.trustedCertificates());
+            }
+        }
+        try {
+            return builder.buildAndLogin().get(CONNECT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new InterruptException(e);
+        } catch (ExecutionException | java.util.concurrent.TimeoutException | RuntimeException e) {
+            Throwable cause = e instanceof ExecutionException ? e.getCause() : e;
+            throw new KafkaException("Failed to connect to Iggy at " + config.host() + ":" + config.port(), cause);
         }
     }
 

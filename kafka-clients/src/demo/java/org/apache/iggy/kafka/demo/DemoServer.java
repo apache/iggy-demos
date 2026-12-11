@@ -77,6 +77,21 @@ public final class DemoServer extends DemoWeb<DemoServer.Settings, DemoServer.Ru
     /** The consumers' iggy.consumer.mode: reader, or loop to measure the earlier per-partition loop. */
     static final String CONSUMER_MODE = System.getProperty("demo.consumerMode", "reader");
 
+    /**
+     * With "keyed", each record gets a random 8-byte key, so the partition is murmur2(key) % partitions,
+     * as Kafka's producer computes it. Otherwise records are unkeyed.
+     */
+    static final boolean KEYED = "keyed".equals(System.getProperty("demo.partitioning", ""));
+
+    /** The producers' iggy.producer.max.in.flight, or empty for the library's default. */
+    static final String PRODUCER_MAX_IN_FLIGHT = System.getProperty("demo.producerMaxInFlight", "");
+
+    private static byte[] randomKey() {
+        byte[] key = new byte[8];
+        java.util.concurrent.ThreadLocalRandom.current().nextBytes(key);
+        return key;
+    }
+
     DemoServer(String bootstrap, String password) {
         super(bootstrap, password);
     }
@@ -423,6 +438,9 @@ public final class DemoServer extends DemoWeb<DemoServer.Settings, DemoServer.Ru
                 p.putAll(base);
                 p.put("client.id", "demo-producer-" + number);
                 p.put("linger.ms", String.valueOf(settings.linger()));
+                if (!PRODUCER_MAX_IN_FLIGHT.isEmpty()) {
+                    p.put("iggy.producer.max.in.flight", PRODUCER_MAX_IN_FLIGHT);
+                }
                 // Serializer objects rather than class names: the web server's threads may not see
                 // these classes through their context class loader.
                 producer = new IggyKafkaProducer<>(p, new ByteArraySerializer(), new ByteArraySerializer());
@@ -450,7 +468,10 @@ public final class DemoServer extends DemoWeb<DemoServer.Settings, DemoServer.Ru
                     byte[] value = new byte[settings.size()];
                     ByteBuffer.wrap(value).putLong(System.nanoTime());
                     try {
-                        producer.send(new ProducerRecord<>(topic, value), (metadata, error) -> {
+                        ProducerRecord<byte[], byte[]> record = KEYED
+                                ? new ProducerRecord<>(topic, randomKey(), value)
+                                : new ProducerRecord<>(topic, value);
+                        producer.send(record, (metadata, error) -> {
                             if (error == null) {
                                 acked.increment();
                                 if (stats != null) {
