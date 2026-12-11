@@ -66,6 +66,7 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /** Runs the Kafka-shaped clients against a real Iggy server in Docker. */
 class IggyKafkaClientsTest {
@@ -118,6 +119,7 @@ class IggyKafkaClientsTest {
         p.put("bootstrap.servers", bootstrap);
         p.put("iggy.password", "iggy");
         p.put("key.deserializer", StringDeserializer.class.getName());
+        p.put("iggy.consumer.mode", System.getProperty("iggy.consumer.mode", "reader"));
         p.put("value.deserializer", StringDeserializer.class.getName());
         p.put("auto.offset.reset", "earliest");
         p.put("iggy.assignment.refresh.ms", "200");
@@ -748,5 +750,89 @@ class IggyKafkaClientsTest {
                 assertEquals(600, seen.size(), "every record was read");
             }
         }
+    }
+
+    @Test
+    @Timeout(60)
+    void idleConsumerGetsARecordOnAnyPartitionWithoutPolling() throws Exception {
+        assumeTrue(readerMode(), "deferred reads are the reader mode");
+        String topic = topic();
+        int partitions = 8;
+        try (Producer<String, String> producer = new IggyKafkaProducer<>(producerProps(partitions))) {
+            producer.partitionsFor(topic);
+            Properties props = consumerProps("g-" + UUID.randomUUID());
+            props.put("auto.offset.reset", "latest");
+            props.put("fetch.max.wait.ms", "5000");
+            // Loop mode would sleep this long after an empty pass; readers do not use it.
+            props.put("iggy.poll.idle.ms", "2000");
+            try (var consumer = new IggyKafkaConsumer<String, String>(props)) {
+                consumer.subscribe(List.of(topic));
+                long joined = System.currentTimeMillis();
+                while (consumer.assignment().size() < partitions && System.currentTimeMillis() - joined < 20_000) {
+                    consumer.poll(Duration.ofMillis(100));
+                }
+                assertEquals(partitions, consumer.assignment().size());
+
+                for (int partition = 0; partition < partitions; partition += 3) {
+                    // Let every read park on the server, then send to one partition.
+                    assertTrue(consumer.poll(Duration.ofMillis(300)).isEmpty());
+                    int target = partition;
+                    long[] sentAt = new long[1];
+                    Thread sender = new Thread(() -> {
+                        try {
+                            Thread.sleep(500);
+                            sentAt[0] = System.nanoTime();
+                            producer.send(new ProducerRecord<>(topic, target, null, "v" + target))
+                                    .get(10, TimeUnit.SECONDS);
+                        } catch (Exception e) {
+                            throw new RuntimeException(e);
+                        }
+                    });
+                    sender.start();
+                    ConsumerRecords<String, String> records = consumer.poll(Duration.ofSeconds(10));
+                    long receivedAt = System.nanoTime();
+                    sender.join();
+                    assertEquals(1, records.count(), "the record on partition " + target);
+                    assertEquals(target, records.iterator().next().partition());
+                    long millis = (receivedAt - sentAt[0]) / 1_000_000;
+                    // Loop mode would cycle partitions and sleep; a deferred read answers at once.
+                    assertTrue(millis < 250, "record on partition " + target + " took " + millis + " ms");
+                }
+            }
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    void wakeupEndsAWaitOnTheReaders() throws Exception {
+        assumeTrue(readerMode(), "deferred reads are the reader mode");
+        String topic = topic();
+        try (Producer<String, String> producer = new IggyKafkaProducer<>(producerProps(2))) {
+            producer.partitionsFor(topic); // Creates the topic.
+        }
+        Properties props = consumerProps(null);
+        props.put("fetch.max.wait.ms", "10000");
+        try (var consumer = new IggyKafkaConsumer<String, String>(props)) {
+            consumer.assign(List.of(new TopicPartition(topic, 0), new TopicPartition(topic, 1)));
+            consumer.poll(Duration.ofMillis(200));
+            Thread waker = new Thread(() -> {
+                try {
+                    Thread.sleep(500);
+                } catch (InterruptedException e) {
+                    return;
+                }
+                consumer.wakeup();
+            });
+            waker.start();
+            long started = System.currentTimeMillis();
+            assertThrows(WakeupException.class, () -> consumer.poll(Duration.ofSeconds(20)));
+            long millis = System.currentTimeMillis() - started;
+            waker.join();
+            assertTrue(millis < 2_000, "wakeup took " + millis + " ms");
+        }
+    }
+
+    private static boolean readerMode() {
+        return System.getProperty("iggy.consumer.mode", "reader").equals("reader");
     }
 }

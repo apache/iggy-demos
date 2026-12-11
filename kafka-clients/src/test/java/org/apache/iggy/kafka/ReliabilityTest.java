@@ -106,6 +106,7 @@ class ReliabilityTest {
         p.put("bootstrap.servers", bootstrap);
         p.put("iggy.password", "iggy");
         p.put("key.deserializer", StringDeserializer.class.getName());
+        p.put("iggy.consumer.mode", System.getProperty("iggy.consumer.mode", "reader"));
         p.put("value.deserializer", StringDeserializer.class.getName());
         p.put("auto.offset.reset", "earliest");
         p.put("iggy.assignment.refresh.ms", "200");

@@ -92,6 +92,11 @@ abstract class DemoWeb<S extends DemoWeb.RunSettings, R extends DemoWeb.DemoRun<
 
     abstract R newRun(S settings);
 
+    /** The snapshot sent while no run is going. */
+    String idleJson() {
+        return "{\"running\":false}";
+    }
+
     /**
      * Serves one demo on its own port until the JVM exits. Ctrl-C ends the run too, so it still gets
      * to delete what it created.
@@ -209,7 +214,7 @@ abstract class DemoWeb<S extends DemoWeb.RunSettings, R extends DemoWeb.DemoRun<
         if (current == null) {
             gc.drainJson(); // pauses while idle belong to no run
         }
-        String json = current == null ? "{\"running\":false}" : current.snapshot(gc.drainJson());
+        String json = current == null ? idleJson() : current.snapshot(gc.drainJson());
         byte[] event = ("data: " + json + "\n\n").getBytes(StandardCharsets.UTF_8);
         for (HttpExchange listener : listeners) {
             try {

@@ -16,7 +16,9 @@ The jar is not in any Maven repository. Build it with `mvn package` (see Buildin
 
 These Kafka settings work as they do in Kafka: `bootstrap.servers` (only the first entry is used), `key.serializer`, `value.serializer`, `key.deserializer`, `value.deserializer`, `client.id`, `linger.ms`, `buffer.memory`, `max.block.ms`, `metadata.max.age.ms`, `request.timeout.ms`, `group.id`, `enable.auto.commit`, `auto.commit.interval.ms`, `auto.offset.reset`, `max.poll.records` and `allow.auto.create.topics`.
 
-`max.partition.fetch.bytes` (default 1 MiB) caps each fetch from a partition, as in Kafka, but approximately: Iggy counts a request in messages, so the client sizes each request from the mean payload size of the partition's last fetch. Keys and headers are not counted. The cap only matters when a consumer is catching up on a backlog. Raising it lets a consumer catch up in fewer requests, at the cost of more buffered memory per assigned partition.
+`fetch.max.wait.ms` (default 500) is how long the server holds a read open when there is nothing new, as in Kafka. Iggy answers as soon as one record arrives, so `fetch.min.bytes` is not used. Iggy caps the wait at its `sharding.deferred_poll_max_wait`, 30 s by default, and this library refuses values above 30 s.
+
+`max.partition.fetch.bytes` (default 1 MiB) is the byte limit of each read. In the default reader mode one read covers all of a topic's partitions, and with the defaults the Iggy reader prefetches up to 3 reads per topic. The consumer also buffers records for each assigned partition: up to `iggy.fetch.max.records` records or `max.partition.fetch.bytes`, plus one more read. With the defaults that is about 3 MiB per topic plus up to 2 MiB per assigned partition. In loop mode it caps each fetch from a partition, approximately: Iggy counts a request in messages, so the client sizes each request from the mean payload size of the partition's last fetch. Keys and headers are not counted.
 
 Settings specific to Iggy:
 
@@ -27,8 +29,9 @@ Settings specific to Iggy:
 | `iggy.auto.create.topics` | `true` | Create missing streams and topics |
 | `iggy.default.partitions` | `1` | Partition count for topics created automatically |
 | `iggy.assignment.refresh.ms` | `1000` | How often a subscribed consumer asks Iggy for its partitions |
-| `iggy.poll.idle.ms` | `20` | How long `poll()` waits before trying again after a pass over its partitions found nothing. Lower values cut latency after a quiet spell at the cost of more requests |
-| `iggy.fetch.max.records` | `5000` | Most records fetched per partition per request. After the first fetch from a partition, the count is cut to keep a request near `max.partition.fetch.bytes`. Fetched records are buffered per assigned partition, and `max.poll.records` caps how many each `poll()` hands back |
+| `iggy.consumer.mode` | `reader` | How the consumer reads. `reader` uses the Iggy SDK's partition reader: one deferred read per topic covers all of its assigned partitions, and the server answers as soon as any of them has a record. `loop` is the earlier client-side loop, kept for comparison: one request per partition in turn, then a sleep of `iggy.poll.idle.ms` |
+| `iggy.poll.idle.ms` | `20` | Loop mode only. How long `poll()` sleeps after a pass over its partitions found nothing |
+| `iggy.fetch.max.records` | `5000` | Most records per read. In loop mode, after the first fetch from a partition, the count is cut to keep a request near `max.partition.fetch.bytes`. Fetched records are buffered per assigned partition, and `max.poll.records` caps how many each `poll()` hands back |
 
 ## Security
 
@@ -80,7 +83,7 @@ Limits:
 | Group | Metrics |
 |---|---|
 | `producer-metrics` | `record-send-total`, `record-send-rate`, `record-error-total`, `record-error-rate`, `request-latency-avg`, `buffer-available-bytes` |
-| `consumer-fetch-manager-metrics` | `records-consumed-total`, `records-consumed-rate`, `bytes-consumed-total`, `bytes-consumed-rate`, `fetch-total`, `fetch-rate`, `fetch-latency-avg`, and `records-lag` per assigned partition (tagged `topic` and `partition`) |
+| `consumer-fetch-manager-metrics` | `records-consumed-total`, `records-consumed-rate`, `bytes-consumed-total`, `bytes-consumed-rate`, `fetch-total`, `fetch-rate`, `fetch-latency-avg` (loop mode only), and `records-lag` per assigned partition (tagged `topic` and `partition`) |
 | `consumer-coordinator-metrics` | `commit-total`, `commit-rate`, `assigned-partitions` |
 | `admin-client-metrics` | `request-total`, `request-rate`, `failed-request-total`, `failed-request-rate`, `request-latency-avg` |
 
@@ -97,7 +100,9 @@ Nothing is exported over JMX.
 - A consumer cannot commit offsets for a group it has not joined, as Kafka allows for an empty group. `commitSync` throws `UnsupportedOperationException`, because Iggy 0.10.0 only stores a group offset from the member that owns the partition.
 - `commitAsync` commits on the calling thread and runs its callback before it returns.
 - `offsetsForTimes()` searches by Iggy append time, not by record timestamp.
-- Iggy has no long poll. With nothing buffered, `poll()` sends one request per assigned partition, then waits `iggy.poll.idle.ms` (20 ms by default) if nothing came back. An idle consumer on many partitions keeps sending requests, and after a quiet spell a record can take up to that wait to arrive.
+- In reader mode, `fetch-total` counts the batches the readers delivered, not requests, because the reader decides when to read. A paused partition still receives batches. A topic's reader stops while any of its partitions, paused or not, has `iggy.fetch.max.records` records or `max.partition.fetch.bytes` buffered, which also holds back the topic's other partitions.
+- In reader mode, a subscribed consumer joins each topic's group through the SDK's reader, which follows the member's assignment. A partition that moves to another member is still drained from what this consumer buffered, and is then revoked.
+- In loop mode, `poll()` sends one request per assigned partition in turn, then sleeps `iggy.poll.idle.ms` if nothing came back. An idle consumer on many partitions keeps sending requests, and after a quiet spell a record can take up to that sleep plus a pass over the partitions to arrive.
 - `currentLag()` is empty until the first fetch from the partition, then reports the lag as of the latest fetch. `subscribe(SubscriptionPattern)` is unsupported.
 - One connection per client. Only the first `bootstrap.servers` entry is used.
 
@@ -123,6 +128,8 @@ Only one demo runs at a time. Starting a run in one tab stops the run in the oth
 
 Each demo also has a main of its own, used by the benchmark script: `-Ddemo.main=org.apache.iggy.kafka.demo.DemoServer` or `-Ddemo.main=org.apache.iggy.kafka.demo.IggySdkDemoServer` serves just that demo's page at http://localhost:8080.
 
+The Kafka clients demo uses reader mode. Start it with `-Ddemo.consumerMode=loop`, or run the benchmark script with `MODE=loop`, to measure the earlier loop under the same load.
+
 Iggy's segment cleaner runs once a minute by default, which lets a full-speed run overshoot the topic cap by several GB between passes. Start Iggy with `IGGY_DATA_MAINTENANCE_MESSAGES_INTERVAL=5s` for the demo.
 
 The demo code lives in `src/demo` and only compiles under the `demo` profile. Run `mvn clean` before packaging the library, so the demo classes are not left in `target/classes`.
@@ -136,7 +143,7 @@ The Kafka clients tab runs producers and consumers from this library. Consumers 
 Sliders set:
 
 - message size, rate per producer and number of producers
-- the producers' batch wait (`linger.ms`) and the consumers' poll wait (`iggy.poll.idle.ms`)
+- the producers' batch wait (`linger.ms`) and the consumers' poll wait (`iggy.poll.idle.ms`, which only has an effect in loop mode)
 - number of topics, partitions per topic and topic skew
 - number of services, topics per service and instances per service
 
@@ -148,7 +155,7 @@ Each send picks a topic at random with Zipf weights, so a few topics are busy an
 
 Every service that reads a topic reads each of its messages once, so the consumed rate can be higher than the produced rate.
 
-An instance reads its partitions one at a time, so latency grows with the number of partitions an instance owns. The table shows each service's topics, instances, partitions per instance, rate, lag and latency. The latency chart has a line for each of the first four services.
+An instance waits on all of its partitions at once, one deferred read per topic. In loop mode it reads them one at a time instead, so latency grows with the number of partitions an instance owns. The table shows each service's topics, instances, partitions per instance, rate, lag and latency. The latency chart has a line for each of the first four services.
 
 The JVM reports each garbage collection pause, and the demo marks any second with a pause of 10 ms or more on the charts in red, labelled with the pause length. The tooltip and the data table list every pause, however short, so a latency spike can be matched to a pause or ruled out.
 
