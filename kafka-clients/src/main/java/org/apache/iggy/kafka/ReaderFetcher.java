@@ -20,8 +20,10 @@
 package org.apache.iggy.kafka;
 
 import org.apache.iggy.client.async.reader.PartitionReader;
+import org.apache.iggy.client.async.reader.PartitionReaderBuilder;
 import org.apache.iggy.client.async.reader.ReadException;
 import org.apache.iggy.consumergroup.Consumer;
+import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.identifier.ConsumerId;
 import org.apache.iggy.message.CommitPolicy;
 import org.apache.iggy.message.PollOptions;
@@ -39,11 +41,13 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BiConsumer;
@@ -69,7 +73,12 @@ final class ReaderFetcher {
 
     private final IggyConnection connection;
     private final PollOptions options;
+    /** A reader refuses to start unless its prefetch has room for one read. */
+    private final long prefetchBytes;
+
     private final Map<String, TopicReader> readers = new LinkedHashMap<>();
+    /** Released when a read completes and by {@link #wake}. */
+    private final Semaphore signal = new Semaphore(0);
 
     ReaderFetcher(IggyConnection connection, long count, Duration maxWait, long maxBytes) {
         this.connection = connection;
@@ -79,7 +88,7 @@ final class ReaderFetcher {
                 .withMinCount(1)
                 .withMaxBytes(maxBytes)
                 .withCommit(CommitPolicy.manual());
-        options.validate();
+        this.prefetchBytes = Math.max(PartitionReaderBuilder.DEFAULT_PREFETCH_BYTES, maxBytes);
     }
 
     private static final class TopicReader {
@@ -110,7 +119,10 @@ final class ReaderFetcher {
         }
         PartitionReader reader = build(
                 topic,
-                connection.reader(topic, Consumer.group(ConsumerId.of(groupId))).options(options));
+                connection
+                        .reader(topic, Consumer.group(ConsumerId.of(groupId)))
+                        .options(options)
+                        .prefetchBytes(prefetchBytes));
         readers.put(topic, new TopicReader(reader, null));
     }
 
@@ -141,16 +153,17 @@ final class ReaderFetcher {
                             .reader(topic, consumer)
                             .partitions(ids)
                             .start(STANDALONE_START)
-                            .options(options));
+                            .options(options)
+                            .prefetchBytes(prefetchBytes));
             readers.put(topic, new TopicReader(reader, Set.copyOf(partitions)));
             opened.add(topic);
         });
         return opened;
     }
 
-    private static PartitionReader build(String topic, org.apache.iggy.client.async.reader.PartitionReaderBuilder b) {
+    private static PartitionReader build(String topic, PartitionReaderBuilder builder) {
         try {
-            return b.build().get(BUILD_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            return builder.build().get(BUILD_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new InterruptException(e);
@@ -173,13 +186,14 @@ final class ReaderFetcher {
 
     /**
      * Hands each finished {@code next()} to {@code deliver}, then opens the next one for every topic
-     * that {@code blocked} does not hold back. A read error of a topic is handed over as well, with
-     * a null batch.
+     * that {@code blocked} does not hold back. Read errors go to {@code failed}, every one of them
+     * before the first exception it throws is passed on.
      */
     void drain(
             BiConsumer<String, PolledMessages> deliver,
             BiConsumer<String, Throwable> failed,
             Predicate<String> blocked) {
+        signal.drainPermits();
         List<Map.Entry<String, Throwable>> errors = new ArrayList<>();
         readers.forEach((topic, r) -> {
             if (r.pending != null && r.pending.isDone()) {
@@ -197,28 +211,39 @@ final class ReaderFetcher {
         readers.forEach((topic, r) -> {
             if (r.pending == null && !blocked.test(topic)) {
                 r.pending = r.reader.next();
+                r.pending.whenComplete((batch, error) -> signal.release());
             }
         });
-        errors.forEach(e -> failed.accept(e.getKey(), e.getValue()));
+        KafkaException first = null;
+        for (Map.Entry<String, Throwable> error : errors) {
+            try {
+                failed.accept(error.getKey(), error.getValue());
+            } catch (KafkaException e) {
+                if (first == null) {
+                    first = e;
+                } else {
+                    first.addSuppressed(e);
+                }
+            }
+        }
+        if (first != null) {
+            throw first;
+        }
     }
 
-    /** Waits until a reader has a batch, {@code wake} completes, or the wait ends. */
-    void await(long millis, CompletableFuture<Void> wake) {
-        List<CompletableFuture<?>> waits = new ArrayList<>();
-        waits.add(wake);
-        readers.values().forEach(r -> {
-            if (r.pending != null) {
-                waits.add(r.pending);
-            }
-        });
+    /** Waits until a reader has a batch, {@link #wake} is called, or the wait ends. */
+    void await(long millis) {
         try {
-            CompletableFuture.anyOf(waits.toArray(CompletableFuture[]::new)).get(millis, TimeUnit.MILLISECONDS);
+            signal.tryAcquire(millis, TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new InterruptException(e);
-        } catch (TimeoutException | ExecutionException | CancellationException e) {
-            // A timeout ends the wait; a failed read is reported by the next drain.
         }
+    }
+
+    /** Ends a wait in {@link #await}. May be called from any thread. */
+    void wake() {
+        signal.release();
     }
 
     /**
@@ -239,8 +264,11 @@ final class ReaderFetcher {
             if (!pending.cancel(false)) {
                 try {
                     deliver.accept(tp.topic(), pending.join());
-                } catch (CancellationException | CompletionException e) {
-                    // Nothing to hand over; a lasting read error shows up on the next read.
+                } catch (CompletionException e) {
+                    Optional<TopicPartition> stopped = failedPartition(tp.topic(), e.getCause());
+                    if (!stopped.equals(Optional.of(tp))) {
+                        r.pending = pending; // This seek does not resolve it; the next drain reports it.
+                    }
                 }
             }
         }
@@ -281,6 +309,20 @@ final class ReaderFetcher {
 
     void closeAll() {
         List.copyOf(readers.keySet()).forEach(this::close);
+    }
+
+    /** The partition a read error belongs to, or empty for an error of the whole reader. */
+    static Optional<TopicPartition> failedPartition(String topic, Throwable error) {
+        return error instanceof ReadException read && read.partitionId().isPresent()
+                ? Optional.of(new TopicPartition(topic, (int) read.partitionId().getAsLong()))
+                : Optional.empty();
+    }
+
+    /** Whether a read error says the records the reader was reading are gone, as in a recreated topic. */
+    static boolean isHistoryGone(Throwable error) {
+        return error instanceof ReadException read
+                && read.errorCode().isPresent()
+                && read.errorCode().getAsLong() == IggyErrorCode.HISTORY_UNAVAILABLE.getCode();
     }
 
     /** Whether a read error says the topic or partition is gone, so a refresh should follow. */

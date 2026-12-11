@@ -54,9 +54,11 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
@@ -517,6 +519,81 @@ class IggyKafkaClientsTest {
     }
 
     @Test
+    void fullBatchIsSentWithoutLingering() throws Exception {
+        String topic = topic();
+        Properties props = producerProps(1);
+        props.put("linger.ms", "2000");
+        props.put("batch.size", "1000");
+        try (Producer<String, String> producer = new IggyKafkaProducer<>(props)) {
+            producer.partitionsFor(topic); // create the topic first
+            long start = System.nanoTime();
+            List<Future<RecordMetadata>> sent = new ArrayList<>();
+            for (int i = 0; i < 10; i++) {
+                sent.add(producer.send(new ProducerRecord<>(topic, "x".repeat(1000))));
+            }
+            for (Future<RecordMetadata> f : sent) {
+                f.get(30, TimeUnit.SECONDS);
+            }
+            long tookMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            assertTrue(tookMs < 1500, "full batches do not wait for linger.ms: " + tookMs + " ms");
+        }
+    }
+
+    @Test
+    void unkeyedRecordsMoveOffAPartitionThatIsDeleted() throws Exception {
+        String topic = topic();
+        Properties props = producerProps(2);
+        props.put("batch.size", "0"); // each record goes to the other partition
+        try (Producer<String, String> producer = new IggyKafkaProducer<>(props)) {
+            int partition;
+            do {
+                partition = producer.send(new ProducerRecord<>(topic, "before"))
+                        .get(30, TimeUnit.SECONDS)
+                        .partition();
+            } while (partition != 0);
+
+            deletePartition(topic);
+
+            RecordMetadata after =
+                    producer.send(new ProducerRecord<>(topic, "after")).get(30, TimeUnit.SECONDS);
+            assertEquals(0, after.partition());
+            assertTrue(after.hasOffset());
+        }
+    }
+
+    @Test
+    void sendToATopicWithNoPartitionsFailsTheRecord() throws Exception {
+        String topic = topic();
+        try (Producer<String, String> producer = new IggyKafkaProducer<>(producerProps(1))) {
+            producer.partitionsFor(topic); // create the topic first
+        }
+        deletePartition(topic);
+
+        try (Producer<String, String> producer = new IggyKafkaProducer<>(producerProps(1))) {
+            for (String key : new String[] {null, "key"}) {
+                Future<RecordMetadata> sent = producer.send(new ProducerRecord<>(topic, key, "v"));
+                ExecutionException failed =
+                        assertThrows(ExecutionException.class, () -> sent.get(30, TimeUnit.SECONDS));
+                assertInstanceOf(TimeoutException.class, failed.getCause());
+            }
+        }
+    }
+
+    private static void deletePartition(String topic) {
+        try (var admin = org.apache.iggy.client.blocking.tcp.IggyTcpClient.builder()
+                .host(iggy.getHost())
+                .port(iggy.getMappedPort(8090))
+                .credentials("iggy", "iggy")
+                .buildAndLogin()) {
+            admin.partitions()
+                    .deletePartitions(
+                            org.apache.iggy.identifier.StreamId.of("kafka"),
+                            org.apache.iggy.identifier.TopicId.of(topic),
+                            1L);
+        }
+    }
+
+    @Test
     void batchSizeZeroStillSendsEveryRecordInOrder() throws Exception {
         String topic = topic();
         Properties props = producerProps(1);
@@ -929,6 +1006,49 @@ class IggyKafkaClientsTest {
                 next[r.partition()]++;
             }
         }
+    }
+
+    @Test
+    void lingerAppliesWhileOtherPartitionsFinishSends() throws Exception {
+        String topic = topic();
+        Properties props = producerProps(2);
+        props.put("linger.ms", "1000");
+        try (Producer<String, String> producer = new IggyKafkaProducer<>(props)) {
+            producer.partitionsFor(topic); // create the topic first
+            AtomicReference<Future<RecordMetadata>> second = new AtomicReference<>();
+            AtomicLong secondSent = new AtomicLong();
+            CountDownLatch secondSubmitted = new CountDownLatch(1);
+            // The callback runs on the sender thread as it takes the first send's result.
+            producer.send(new ProducerRecord<>(topic, 0, null, "first"), (m, e) -> {
+                        secondSent.set(System.nanoTime());
+                        second.set(producer.send(new ProducerRecord<>(topic, 1, null, "second")));
+                        secondSubmitted.countDown();
+                    })
+                    .get(30, TimeUnit.SECONDS);
+            assertTrue(secondSubmitted.await(30, TimeUnit.SECONDS));
+            second.get().get(30, TimeUnit.SECONDS);
+            long waitedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - secondSent.get());
+            assertTrue(waitedMs >= 900, "the second record waited linger.ms, not " + waitedMs + " ms");
+        }
+    }
+
+    @Test
+    void busyPartitionDoesNotHoldUpTheOthers() throws Exception {
+        String topic = topic();
+        Properties props = producerProps(2);
+        props.put(IggyKafkaProducer.MAX_IN_FLIGHT, "1");
+        List<Integer> completed = new CopyOnWriteArrayList<>();
+        String megabyte = "x".repeat(1024 * 1024);
+        try (Producer<String, String> producer = new IggyKafkaProducer<>(props)) {
+            producer.partitionsFor(topic); // create the topic first
+            for (int i = 0; i < 20; i++) { // several requests' worth
+                producer.send(new ProducerRecord<>(topic, 0, null, megabyte), (m, e) -> completed.add(0));
+            }
+            producer.send(new ProducerRecord<>(topic, 1, null, "small"), (m, e) -> completed.add(1));
+            producer.flush();
+        }
+        assertEquals(21, completed.size());
+        assertTrue(completed.indexOf(1) < 20, "partition 1 is sent before the last of partition 0");
     }
 
     @Test
