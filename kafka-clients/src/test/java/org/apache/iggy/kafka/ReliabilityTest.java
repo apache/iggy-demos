@@ -133,6 +133,25 @@ class ReliabilityTest {
         }
     }
 
+    /** Every stored record, for a topic whose number of stored records is not known. */
+    private static List<ConsumerRecord<String, String>> readToEnd(String topic, int partitions) {
+        try (var consumer = new IggyKafkaConsumer<String, String>(consumerProps(null))) {
+            List<TopicPartition> tps = new ArrayList<>();
+            for (int p = 0; p < partitions; p++) {
+                tps.add(new TopicPartition(topic, p));
+            }
+            Map<TopicPartition, Long> ends = consumer.endOffsets(tps);
+            consumer.assign(tps);
+            List<ConsumerRecord<String, String>> all = new ArrayList<>();
+            long deadline = System.currentTimeMillis() + 30_000;
+            while (tps.stream().anyMatch(tp -> consumer.position(tp) < ends.get(tp))) {
+                assertTrue(System.currentTimeMillis() < deadline, "read to the end of every partition");
+                consumer.poll(Duration.ofMillis(200)).forEach(all::add);
+            }
+            return all;
+        }
+    }
+
     @Test
     void sendFailsWhileServerIsDownAndWorksAfterwards() throws Exception {
         String topic = topic();
@@ -171,6 +190,34 @@ class ReliabilityTest {
                 }
             }
             assertTrue(after != null, "sends work again after the server comes back");
+        }
+    }
+
+    @Test
+    void finishedPartitionSendsWhatWaitedWithoutLingering() throws Exception {
+        String topic = topic();
+        Properties props = producerProps(2);
+        props.put("linger.ms", "2000");
+        try (Producer<String, String> producer = new IggyKafkaProducer<>(props)) {
+            producer.send(new ProducerRecord<>(topic, 0, null, "warm-up")).get(30, TimeUnit.SECONDS);
+            Future<RecordMetadata> inFlight;
+            Future<RecordMetadata> waiting;
+            iggy.getDockerClient().pauseContainerCmd(iggy.getContainerId()).exec();
+            try {
+                inFlight = producer.send(new ProducerRecord<>(topic, 0, null, "in flight"));
+                Thread.sleep(2500); // It lingers, then goes out to the paused server.
+                waiting = producer.send(new ProducerRecord<>(topic, 0, null, "waiting"));
+                producer.send(new ProducerRecord<>(topic, 1, null, "lingering"));
+            } finally {
+                iggy.getDockerClient()
+                        .unpauseContainerCmd(iggy.getContainerId())
+                        .exec();
+            }
+            inFlight.get(30, TimeUnit.SECONDS);
+            long start = System.nanoTime();
+            waiting.get(30, TimeUnit.SECONDS);
+            long waitedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            assertTrue(waitedMs < 1000, "sent when the partition was free, not after " + waitedMs + " ms");
         }
     }
 
@@ -262,7 +309,7 @@ class ReliabilityTest {
                 confirmed.size() >= settled * partitions,
                 "the records awaited before the stall were sent: " + confirmed.size());
         assertTrue(confirmed.size() < futures.size(), "the stall caught records still queued or in flight");
-        List<ConsumerRecord<String, String>> records = readAll(topic, partitions, confirmed.size() + partitions);
+        List<ConsumerRecord<String, String>> records = readToEnd(topic, partitions);
         Set<String> read = new HashSet<>();
         Map<Integer, Integer> lastIndex = new HashMap<>();
         for (ConsumerRecord<String, String> r : records) {

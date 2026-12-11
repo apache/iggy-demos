@@ -58,8 +58,8 @@ import java.util.function.Function;
  * One logged-in Iggy TCP client plus the topic metadata the Kafka facades need.
  *
  * <p>Every Kafka topic maps to an Iggy topic of the same name inside a single configured stream.
- * Access to the underlying client is serialised, so the producer's caller threads and its sender
- * thread can share one connection.
+ * Access to the underlying client is serialised, so the producer's caller threads can share one
+ * connection.
  */
 final class IggyConnection implements AutoCloseable {
 
