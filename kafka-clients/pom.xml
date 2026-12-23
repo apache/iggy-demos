@@ -31,7 +31,7 @@ under the License.
   <properties>
     <maven.compiler.release>17</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-    <kafka.version>4.3.0</kafka.version>
+    <kafka.version>4.2.2</kafka.version>
     <iggy.version>0.10.0</iggy.version>
     <!-- The demo to run: DemoServer (this library's Kafka clients) or IggySdkDemoServer (the Iggy SDK directly) -->
     <demo.main>org.apache.iggy.kafka.demo.DemoLauncher</demo.main>
@@ -157,7 +157,7 @@ under the License.
     <profile>
       <id>kafka3</id>
       <properties>
-        <kafka3.version>3.9.1</kafka3.version>
+        <kafka3.version>4.2.2</kafka3.version>
       </properties>
       <build>
         <plugins>
